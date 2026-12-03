@@ -593,7 +593,7 @@ func TestSiteResultRecognitionUsesServerClaimSharedRecognizerAndDoesNotConsumeDo
 		return tmdb.NewForTest("test-token", upstream.URL, upstream.Client())
 	}
 	service.SetMetadataSettings(metadata)
-	adapter.searchTitle = "Seven.Samurai.1954.2160p.UHD.BluRay.REMUX.HDR10.DoVi.x265.DTS-HD.[GROUP]"
+	adapter.searchTitle = "Seven.Samurai.1954.2160p.UHD.BluRay.REMUX.HDR10.DoVi.x265.DTS-HD.MA.[GROUP]"
 	created, err := service.Create(context.Background(), actor, validSiteInput("PTTime", "https://one.example.test"), RequestContext{})
 	if err != nil {
 		t.Fatal(err)
@@ -610,7 +610,7 @@ func TestSiteResultRecognitionUsesServerClaimSharedRecognizerAndDoesNotConsumeDo
 	if result.Status != mediaRecognitionStatusMatched || result.Title != "七武士" || result.OriginalTitle != "Seven Samurai" || result.MediaType != "movie" || result.Year == nil || *result.Year != 1954 || result.TMDBID == nil || *result.TMDBID != 346 {
 		t.Fatalf("recognition=%+v", result)
 	}
-	if !strings.HasPrefix(result.PosterURL, "/api/v1/discovery/images/tmdb/") || result.Specifications.Resolution != "2160p" || result.Specifications.Source != "UHD BluRay REMUX" || result.Specifications.VideoCodec != "H.265/HEVC" || result.Specifications.AudioCodec != "DTS-HD" || result.Specifications.HDR != "HDR10 / Dolby Vision" || result.Specifications.ReleaseGroup != "GROUP" {
+	if !strings.HasPrefix(result.PosterURL, "/api/v1/discovery/images/tmdb/") || result.Specifications.Resolution != "2160p" || result.Specifications.Source != "UHD BluRay REMUX" || result.Specifications.VideoCodec != "H.265/HEVC" || result.Specifications.AudioCodec != "DTS-HD MA" || result.Specifications.HDR != "HDR10 / Dolby Vision" || result.Specifications.ReleaseGroup != "GROUP" {
 		t.Fatalf("recognition presentation=%+v", result)
 	}
 	if adapter.downloads != 0 {

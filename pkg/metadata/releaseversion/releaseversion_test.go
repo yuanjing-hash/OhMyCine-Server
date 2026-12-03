@@ -15,6 +15,12 @@ func TestParseExtractsOrderedReleaseVersionWithoutNoise(t *testing.T) {
 		{"Ordinary.Movie.2024.x265.DTS-GROUP.mkv", "H265 DTS"},
 		{"三傻大闹宝莱坞 (2009) 1080p h264 DTSHD-MA.mkv", "1080p H264 DTS-HD MA"},
 		{"三傻大闹宝莱坞 (2009) 1080p h265 AC3.mkv", "1080p H265 AC3"},
+		{"Movie.2024.DTS:X.7.1.mkv", "DTS-X 7.1"},
+		{"Movie.2024.DTS-HD.HR.5.1.mkv", "DTS-HD HR 5.1"},
+		{"Movie.2024.DTS-HD.HRA.5.1.mkv", "DTS-HD HRA 5.1"},
+		{"Movie.2024.DTS-ES.6.1.mkv", "DTS-ES 6.1"},
+		{"Movie.2024.DTS96-24.5.1.mkv", "DTS 96-24 5.1"},
+		{"Movie.2024.DTS.Express.5.1.mkv", "DTS Express 5.1"},
 		{"A.Movie.About.IMAX.2024.mkv", "IMAX"},
 		{"DVD.Collection.2024.DVDRip.mkv", "DVDRip"},
 	}
@@ -26,7 +32,7 @@ func TestParseExtractsOrderedReleaseVersionWithoutNoise(t *testing.T) {
 }
 
 func TestCanonicalReleaseLabelsAreStable(t *testing.T) {
-	for _, source := range []string{"Movie.1080p.x265.DTS-HD.MA.5.1.mkv", "Movie.2160p.DV.HDR10+.TrueHD.Atmos.mkv", "Movie.WEB-DL.H264.DDP5.1.mkv"} {
+	for _, source := range []string{"Movie.1080p.x265.DTS-HD.MA.5.1.mkv", "Movie.2160p.DV.HDR10+.TrueHD.Atmos.mkv", "Movie.WEB-DL.H264.DDP5.1.mkv", "Movie.DTS:X.mkv", "Movie.DTS-HD.HR.mkv", "Movie.DTS-HD.HRA.mkv", "Movie.DTS-ES.mkv", "Movie.DTS96-24.mkv", "Movie.DTS.Express.mkv"} {
 		label := Parse(source)
 		if got := Parse("Movie - " + label + ".mkv"); got != label {
 			t.Errorf("%q became %q", label, got)

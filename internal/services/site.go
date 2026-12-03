@@ -23,6 +23,7 @@ import (
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/mediarecognition"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/releaseversion"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/tmdb"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/resourcecontent"
 	sitepkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/site"
@@ -1705,11 +1706,13 @@ func siteRecognitionSpecifications(specifications []string, releaseGroup string)
 	result.Source = strings.Join(sources, " ")
 	result.VideoCodec = first("X265", "H.265/HEVC", "H265", "H.265/HEVC", "H.265", "H.265/HEVC", "HEVC", "H.265/HEVC", "X264", "H.264/AVC", "H264", "H.264/AVC", "H.264", "H.264/AVC", "AV1", "AV1")
 	audio := make([]string, 0, 3)
-	seenAudio := map[string]struct{}{}
-	for _, candidate := range []struct{ token, label string }{{"TRUEHD", "TrueHD"}, {"DTS-HD", "DTS-HD"}, {"DTS", "DTS"}, {"DDP", "Dolby Digital Plus"}, {"DD", "Dolby Digital"}, {"AAC", "AAC"}, {"ATMOS", "Atmos"}} {
-		if _, exists := seenAudio[candidate.label]; contains(candidate.token) && !exists {
+	dts := releaseversion.DTSProfile(strings.Join(specifications, " "))
+	for _, candidate := range []struct {
+		present bool
+		label   string
+	}{{contains("TRUEHD"), "TrueHD"}, {dts != "", dts}, {contains("DDP"), "Dolby Digital Plus"}, {contains("DD"), "Dolby Digital"}, {contains("AAC"), "AAC"}, {contains("ATMOS"), "Atmos"}} {
+		if candidate.present {
 			audio = append(audio, candidate.label)
-			seenAudio[candidate.label] = struct{}{}
 		}
 	}
 	result.AudioCodec = strings.Join(audio, " / ")

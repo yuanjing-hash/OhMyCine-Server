@@ -2,6 +2,8 @@
 
 The web media-library work menu and detail page open the same deletion dialog on the current page. Preparation reads the exact file list and shows its progress. The user still confirms the prepared list by entering the work title. Deletion completion updates the current catalog view and leaves the result dialog visible.
 
+The prepared list and file counts include the work's videos and associated source subtitles/sidecars. Assets still shared by another work remain in place. Existing managed STRM/NFO/artwork cleanup follows catalog publication. When cloud empty-directory cleanup is enabled, deleting the final source file also schedules the existing cleanup for its now-empty source ancestors, stopping at the configured library root.
+
 The existing endpoints remain compatible with JSON clients:
 
 - `POST /api/v1/media-libraries/:id/catalog/:work/deletion-preview`

@@ -28,6 +28,9 @@ func saveCatalogDeletionPreviewTx(tx *gorm.DB, preview *models.MediaCatalogDelet
 	if evidence.State != "quiescent" || prior.ActorID != preview.ActorID || prior.ConsumedAt != nil || prior.EntryDigest != preview.EntryDigest || prior.StorageType != preview.StorageType || json.Unmarshal([]byte(prior.SnapshotJSON), &old) != nil || !sameDeletionRecoveryFence(old.CatalogFence, snapshot.CatalogFence) || old.BoundaryDigest != snapshot.BoundaryDigest || old.LibraryRootID != snapshot.LibraryRootID {
 		return catalogPhysicalUnsettledError()
 	}
+	if old.Version >= 4 && old.AssetDigest != snapshot.AssetDigest {
+		return catalogPhysicalUnsettledError()
+	}
 	updates := map[string]any{"token_hash": preview.TokenHash, "expires_at": preview.ExpiresAt, "started_at": nil, "updated_at": preview.UpdatedAt}
 	if err := tx.Model(&prior).Updates(updates).Error; err != nil {
 		return err

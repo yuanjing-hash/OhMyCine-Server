@@ -175,7 +175,7 @@ var _ uploadSDK = (*uploadTestSDK)(nil)
 // Exercise the OSS primitives over real loopback HTTP, including retransmission
 // and cancellation. No provider credentials or public endpoint are involved.
 func TestObservedUploadTransfersBodiesAndReconcilesCompletion(t *testing.T) {
-	for _, mode := range []string{"retry", "callback_rejected", "cancel", "small_callback_rejected", "rapid"} {
+	for _, mode := range []string{"retry", "callback_rejected", "cancel", "small_callback_rejected", "rapid", "rapid_mid_upload", "rapid_miss"} {
 		t.Run(mode, func(t *testing.T) {
 			body := bytes.Repeat([]byte("managed upload body\n"), 14_000)
 			if mode == "small_callback_rejected" {
@@ -271,7 +271,12 @@ func TestObservedUploadTransfersBodiesAndReconcilesCompletion(t *testing.T) {
 				return &pan115sdk.UploadOSSTokenResp{AccessKeyID: "local-id", AccessKeySecret: "local-secret", SecurityToken: "local-token"}, nil
 			}
 			result := make(chan error, 1)
-			go func() { result <- uploadOSSObserved(ctx, request, file, initial, server.URL, loadToken) }()
+			rechecks := 0
+			recheck := func() bool {
+				rechecks++
+				return mode == "rapid_mid_upload"
+			}
+			go func() { result <- uploadOSSObserved(ctx, request, file, initial, server.URL, loadToken, recheck) }()
 			if mode == "cancel" {
 				select {
 				case <-partStarted:
@@ -295,7 +300,7 @@ func TestObservedUploadTransfersBodiesAndReconcilesCompletion(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("cancelled HTTP request remained active")
 				}
-			} else if mode == "retry" || mode == "rapid" {
+			} else if mode == "retry" || mode == "rapid" || mode == "rapid_mid_upload" || mode == "rapid_miss" {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -323,12 +328,16 @@ func TestObservedUploadTransfersBodiesAndReconcilesCompletion(t *testing.T) {
 				}
 				previous = sample
 			}
-			if mode == "retry" {
+			if mode == "rapid_mid_upload" {
+				if rechecks != 1 || len(parts) != 1 || completed != 0 || aborted != 1 || previous.TransferredBytes >= int64(len(body)) {
+					t.Fatalf("instant success did not stop multipart cleanly: checks=%d parts=%d completed=%d aborted=%d", rechecks, len(parts), completed, aborted)
+				}
+			} else if mode == "retry" || mode == "rapid_miss" {
 				var actual []byte
 				for part := 1; part <= len(parts); part++ {
 					actual = append(actual, parts[part]...)
 				}
-				if !bytes.Equal(actual, body) || attempts[1] != 2 || len(parts) < 2 || completed != 1 || aborted != 0 || previous.TransferredBytes != int64(len(body)) || previous.NetworkBytes != int64(uploaded) || previous.NetworkBytes <= previous.TransferredBytes {
+				if !bytes.Equal(actual, body) || len(parts) < 2 || completed != 1 || aborted != 0 || previous.TransferredBytes != int64(len(body)) || previous.NetworkBytes != int64(uploaded) || (mode == "retry" && (attempts[1] != 2 || previous.NetworkBytes <= previous.TransferredBytes)) || (mode == "rapid_miss" && rechecks != len(parts)) {
 					t.Fatalf("multipart retry lost content or double-counted logical bytes: parts=%d attempts=%v completed=%d aborted=%d last=%+v received=%d", len(parts), attempts, completed, aborted, previous, uploaded)
 				}
 			} else if mode != "small_callback_rejected" && aborted != 1 {
@@ -376,7 +385,7 @@ func TestObservedUploadTransfersBodiesAndReconcilesCompletion(t *testing.T) {
 		defer stopFirst()
 		secondCtx, stopSecond := context.WithTimeout(context.WithValue(context.Background(), attemptKey{}, "second"), 2*time.Second)
 		defer stopSecond()
-		first, second := adapter.uploadClient(firstCtx), adapter.uploadClient(secondCtx)
+		first, second := adapter.requestClient(firstCtx), adapter.requestClient(secondCtx)
 		if first.Client.GetClient() != httpClient || second.Client.GetClient() != httpClient || first.UserID != sdk.UserID || first.Userkey != sdk.Userkey || first.UploadMetaInfo != sdk.UploadMetaInfo || first.Client.RetryCount != sdk.Client.RetryCount {
 			t.Fatal("upload changed configured SDK identity or HTTP policy")
 		}

@@ -103,12 +103,17 @@ func (localMediaLibraryBackend) OpenListener(_ context.Context, library models.M
 	if err != nil {
 		return nil, err
 	}
-	return &localMediaLibraryListener{watcher: watcher, incremental: time.Duration(library.IncrementalMinutes) * time.Minute}, nil
+	return &localMediaLibraryListener{
+		watcher: watcher, root: root, recoverOnStart: library.BaselineGeneration > 0,
+		incremental: time.Duration(library.IncrementalMinutes) * time.Minute,
+	}, nil
 }
 
 type localMediaLibraryListener struct {
-	watcher     *fsnotify.Watcher
-	incremental time.Duration
+	watcher        *fsnotify.Watcher
+	root           string
+	recoverOnStart bool
+	incremental    time.Duration
 }
 
 func (l *localMediaLibraryListener) Close() error {
@@ -125,6 +130,24 @@ func (l *localMediaLibraryListener) Run(ctx context.Context, reconcile func(cont
 	var debounce *time.Timer
 	var debounceC <-chan time.Time
 	deferredDelay := time.Second
+	recoveryPending := l.recoverOnStart
+	schedule := func(delay time.Duration) {
+		if debounce == nil {
+			debounce = time.NewTimer(delay)
+		} else {
+			if !debounce.Stop() {
+				select {
+				case <-debounce.C:
+				default:
+				}
+			}
+			debounce.Reset(delay)
+		}
+		debounceC = debounce.C
+	}
+	if recoveryPending {
+		schedule(time.Millisecond)
+	}
 	defer func() {
 		if debounce != nil {
 			debounce.Stop()
@@ -141,22 +164,38 @@ func (l *localMediaLibraryListener) Run(ctx context.Context, reconcile func(cont
 			pendingPaths[event.Name] = time.Time{}
 			if event.Op&fsnotify.Create != 0 {
 				if isDirectory, err := osStatDir(event.Name); err == nil && isDirectory {
-					_ = addWatchTree(l.watcher, event.Name)
-				}
-			}
-			if debounce == nil {
-				debounce = time.NewTimer(600 * time.Millisecond)
-			} else {
-				if !debounce.Stop() {
-					select {
-					case <-debounce.C:
-					default:
+					if err := addWatchTree(l.watcher, event.Name); err != nil {
+						return err
 					}
 				}
-				debounce.Reset(600 * time.Millisecond)
 			}
-			debounceC = debounce.C
+			schedule(600 * time.Millisecond)
+		case _, ok := <-l.watcher.Errors:
+			if !ok {
+				return nil
+			}
+			// An overflow/read error has no trustworthy list of missed paths.
+			// Coalesce it with the local reattachment recovery scan.
+			recoveryPending = true
+			schedule(600 * time.Millisecond)
 		case <-debounceC:
+			if recoveryPending {
+				// A missed directory creation also needs its descendants watched
+				// before the recovery scan, so later changes remain incremental.
+				if err := addWatchTree(l.watcher, l.root); err != nil {
+					return err
+				}
+				if err := reconcile(ctx, "full"); err != nil {
+					schedule(deferredDelay)
+					deferredDelay = min(deferredDelay*2, time.Minute)
+					continue
+				}
+				recoveryPending = false
+				clear(pendingPaths)
+				deferredDelay = time.Second
+				debounceC = nil
+				continue
+			}
 			paths := make([]string, 0, len(pendingPaths))
 			for name := range pendingPaths {
 				paths = append(paths, name)
