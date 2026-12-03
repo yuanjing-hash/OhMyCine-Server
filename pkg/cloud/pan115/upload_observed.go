@@ -19,12 +19,14 @@ type observedUploadSDK interface {
 	UploadObserved(context.Context, cloud.UploadRequest, *os.File) error
 }
 
+const rapidUploadRecheckInterval = 5 * time.Minute
+
 // Keep provider preparation, rapid upload, signing and callback semantics in the
 // SDK. Own only the OSS body requests so cancellation and byte samples reach it.
 func (s *sdkAdapter) UploadObserved(ctx context.Context, request cloud.UploadRequest, file *os.File) error {
 	ctx, cancel := context.WithTimeout(ctx, 24*time.Hour)
 	defer cancel()
-	sdk := s.uploadClient(ctx)
+	sdk := s.requestClient(ctx)
 	if request.Progress != nil {
 		request.Progress(cloud.UploadProgress{Phase: "hashing_source"})
 	}
@@ -55,7 +57,27 @@ func (s *sdkAdapter) UploadObserved(ctx context.Context, request cloud.UploadReq
 	if complete, err := initial.Ok(); complete || err != nil {
 		return err
 	}
-	if err := uploadOSSObserved(ctx, request, file, initial, sdk.GetOSSEndpoint(sdk.UseInternalUpload), sdk.GetOSSToken); err != nil {
+	nextRapidCheck := time.Now().Add(rapidUploadRecheckInterval)
+	recheck := func() bool {
+		if ctx.Err() != nil || time.Now().Before(nextRapidCheck) {
+			return false
+		}
+		nextRapidCheck = time.Now().Add(rapidUploadRecheckInterval)
+		checkCtx, stop := context.WithTimeout(ctx, defaultTimeout)
+		defer stop()
+		checkSDK := (&sdkAdapter{Pan115Client: sdk}).requestClient(checkCtx)
+		// Challenge reads use their own position; the original digest is reused
+		// and the caller-owned file is never rewound during multipart transfer.
+		section := io.NewSectionReader(file, 0, digest.Size)
+		reader := &uploadContextReadSeeker{uploadContextReader: uploadContextReader{ctx: checkCtx, reader: section}, seeker: section}
+		result, err := checkSDK.RapidUpload(digest.Size, request.Name, request.ParentID, digest.PreID, digest.QuickID, reader)
+		if err != nil || result == nil {
+			return false // optional lookup failure does not interrupt an upload
+		}
+		complete, err := result.Ok()
+		return complete && err == nil
+	}
+	if err := uploadOSSObserved(ctx, request, file, initial, sdk.GetOSSEndpoint(sdk.UseInternalUpload), sdk.GetOSSToken, recheck); err != nil {
 		return err
 	}
 	if request.Size <= pan115sdk.KB {
@@ -64,7 +86,7 @@ func (s *sdkAdapter) UploadObserved(ctx context.Context, request cloud.UploadReq
 	return nil
 }
 
-func (s *sdkAdapter) uploadClient(ctx context.Context) *pan115sdk.Pan115Client {
+func (s *sdkAdapter) requestClient(ctx context.Context) *pan115sdk.Pan115Client {
 	sdk := *s.Pan115Client
 	// Resty's Clone shares hook storage. Use the SDK's fresh-client entry point
 	// while retaining the configured HTTP transport, cookies and user agent.
@@ -94,7 +116,7 @@ func verifySmallUpload(sdk *pan115sdk.Pan115Client, request cloud.UploadRequest,
 	return pan115sdk.ErrUploadFailed
 }
 
-func uploadOSSObserved(ctx context.Context, request cloud.UploadRequest, file *os.File, initial *pan115sdk.UploadInitResp, endpoint string, loadToken func() (*pan115sdk.UploadOSSTokenResp, error)) error {
+func uploadOSSObserved(ctx context.Context, request cloud.UploadRequest, file *os.File, initial *pan115sdk.UploadInitResp, endpoint string, loadToken func() (*pan115sdk.UploadOSSTokenResp, error), recheck func() bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -186,6 +208,11 @@ func uploadOSSObserved(ctx context.Context, request cloud.UploadRequest, file *o
 			return err
 		}
 		parts = append(parts, part)
+		if recheck != nil && recheck() {
+			// Rapid upload has already published the file. The existing defer
+			// aborts this multipart session; never run its completion callback.
+			return nil
+		}
 	}
 	var body []byte
 	if err := refresh(); err != nil {

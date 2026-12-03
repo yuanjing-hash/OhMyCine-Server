@@ -2,7 +2,11 @@ package pan115
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +28,10 @@ func (s *directURLSDK) DownloadWithUA(pickCode, userAgent string) (*pan115sdk.Do
 	return s.info, nil
 }
 
+func (s *directURLSDK) GetFile(id string) (*pan115sdk.File, error) {
+	return &pan115sdk.File{FileID: id, ParentID: "parent", Name: "video.mkv", Size: 4, PickCode: "pickcode"}, nil
+}
+
 func TestDirectURLNormalizesSDKAcquisitionHeadersToUserAgentRequirement(t *testing.T) {
 	const userAgent = "Emby Web/4.9.5.0"
 	sdk := &directURLSDK{
@@ -32,7 +40,6 @@ func TestDirectURLNormalizesSDKAcquisitionHeadersToUserAgentRequirement(t *testi
 			Url: pan115sdk.FileDownloadUrl{Url: "https://cdn.example.test/video?expires=1787300000", Valid: true},
 			Header: http.Header{
 				"User-Agent":   {userAgent},
-				"Cookie":       {"UID=private; download_token=private"},
 				"Content-Type": {"application/x-www-form-urlencoded"},
 				"Referer":      {"https://115.com/"},
 			},
@@ -55,6 +62,80 @@ func TestDirectURLNormalizesSDKAcquisitionHeadersToUserAgentRequirement(t *testi
 	}
 	if temporary.Headers.Get("Cookie") != "" || temporary.Headers.Get("Referer") != "" || temporary.Headers.Get("Content-Type") != "" {
 		t.Fatalf("SDK acquisition headers escaped provider boundary: names=%v", headerNames(temporary.Headers))
+	}
+}
+
+func TestDownloadResponseAuthStaysScopedThroughReadAndRedirect(t *testing.T) {
+	const userAgent = "test-player"
+	jar, _ := cookiejar.New(nil)
+	apiURL, _ := url.Parse(pan115sdk.ApiDownloadGetUrl)
+	jar.SetCookies(apiURL, []*http.Cookie{{Name: "jar_auth", Value: "private", Secure: true}})
+	api := &http.Client{Jar: jar, Transport: shareReadTransport(func(r *http.Request) (*http.Response, error) {
+		if cookie, err := r.Cookie("UID"); err != nil || cookie.Value != "account" {
+			t.Error("API request lost its account authentication")
+		}
+		if cookie, err := r.Cookie("jar_auth"); err != nil || cookie.Value != "private" {
+			t.Error("API request lost its cookie-jar authentication")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{
+			"Content-Type": {"application/json"},
+			"Set-Cookie":   {"UID=rotated-account; Path=/; Secure", "configured_auth=rotated; Path=/", "jar_auth=rotated; Path=/; Secure", "download_token=link-only; Path=/; HttpOnly; Secure", "removed=old; Max-Age=0"},
+		}, Body: io.NopCloser(strings.NewReader(`{"state":true}`))}, nil
+	})}
+	sdk := pan115sdk.New(pan115sdk.WithClient(api))
+	sdk.SetCookies(&http.Cookie{Name: "UID", Value: "account"}, &http.Cookie{Name: "configured_auth", Value: "private"})
+	adapter := &sdkAdapter{Pan115Client: sdk}
+	requestSDK, headers := adapter.downloadClient(userAgent)
+	if _, err := requestSDK.NewRequest().Post(pan115sdk.ApiDownloadGetUrl); err != nil {
+		t.Fatal(err)
+	}
+	if headers.Get("Cookie") != "download_token=link-only" || headers.Get("User-Agent") != userAgent {
+		t.Fatal("downurl did not separate link authentication from account cookies and response attributes")
+	}
+	readSDK := &directURLSDK{bulkSDK: &bulkSDK{}, info: &pan115sdk.DownloadInfo{
+		Url: pan115sdk.FileDownloadUrl{Url: "https://cdn.example.test/start", Valid: true}, Header: headers,
+	}}
+	for _, foreignFirst := range []bool{false, true} {
+		download := newDownloadHTTPClient()
+		calls := 0
+		download.Transport = shareReadTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			expectedCookie := "download_token=link-only"
+			if r.URL.Host == "other.example.test" || foreignFirst && r.URL.Path == "/final" {
+				expectedCookie = ""
+			}
+			if r.Header.Get("Cookie") != expectedCookie || r.Header.Get("Authorization") != "" || r.UserAgent() != downloadBrowserUserAgent {
+				t.Error("read lost its scoped link authentication or restored it after crossing origins")
+			}
+			response := &http.Response{StatusCode: http.StatusOK, Request: r, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("body"))}
+			if r.URL.Path == "/start" {
+				response.StatusCode = http.StatusFound
+				location := "https://cdn.example.test:443/next"
+				if foreignFirst {
+					location = "https://other.example.test/next"
+				}
+				response.Header.Set("Location", location)
+			} else if r.URL.Path == "/next" {
+				response.StatusCode = http.StatusFound
+				location := "https://other.example.test/final"
+				if foreignFirst {
+					location = "https://cdn.example.test/final"
+				}
+				response.Header.Set("Location", location)
+			}
+			return response, nil
+		})
+		client := &Client{sdk: readSDK, downloadHTTP: download, listRate: rate.NewLimiter(rate.Inf, 1), directRate: rate.NewLimiter(rate.Inf, 1),
+			callSlots: make(chan struct{}, maxInFlightCalls), now: time.Now, jitter: func() time.Duration { return 0 }}
+		result, err := client.OpenRead(context.Background(), cloud.ReadRequest{FileID: "video"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(result.Body)
+		_ = result.Body.Close()
+		if err != nil || string(body) != "body" || calls != 3 {
+			t.Fatalf("read did not complete through both redirects: calls=%d err=%v", calls, err)
+		}
 	}
 }
 

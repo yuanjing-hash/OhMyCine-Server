@@ -340,6 +340,15 @@ func TestPan115CatalogDeletionQueuesArtifactsBeforePublishingRefresh(t *testing.
 	if err := fixture.service.db.Create(&sourceAsset).Error; err != nil {
 		t.Fatal(err)
 	}
+	ownedAsset := models.MediaLibrarySourceAsset{LibraryID: fixture.library.ID, Generation: 1, ProviderID: "owned-subtitle", RelativePath: "/Delete-A.srt", Name: "Delete-A.srt", Extension: ".srt", Size: 1, Active: true}
+	if err := fixture.service.db.Create(&ownedAsset).Error; err != nil {
+		t.Fatal(err)
+	}
+	fixture.driver.items[ownedAsset.ProviderID] = cloudpkg.Item{ID: ownedAsset.ProviderID, ParentID: fixture.library.ProviderRootID, Name: ownedAsset.Name, Size: ownedAsset.Size}
+	subtitleManifest := models.MediaArtifact{OpaqueID: "deleted-subtitle-manifest", RunID: owner.ID, LibraryID: fixture.library.ID, SourceIdentity: fmt.Sprintf("asset:%d", ownedAsset.ID), RelativePath: "/Delete-A.srt", Managed: true, Active: true, Kind: models.MediaArtifactKindSubtitle, TargetKind: models.MediaArtifactTargetLocalProjection, Status: models.MediaArtifactStatusCompleted}
+	if err := fixture.service.db.Create(&subtitleManifest).Error; err != nil {
+		t.Fatal(err)
+	}
 	wake := make(chan struct{}, 1)
 	done := make(chan struct{})
 	close(done)
@@ -374,6 +383,9 @@ func TestPan115CatalogDeletionQueuesArtifactsBeforePublishingRefresh(t *testing.
 	if err := fixture.service.db.First(&sourceAsset, sourceAsset.ID).Error; err != nil || sourceAsset.Generation != 1 {
 		t.Fatalf("source asset=%+v err=%v", sourceAsset, err)
 	}
+	if err := fixture.service.db.First(&ownedAsset, ownedAsset.ID).Error; err != nil || ownedAsset.Active {
+		t.Fatalf("deleted source asset=%+v err=%v", ownedAsset, err)
+	}
 	// Unrelated synthetic source assets have no provider bytes: a bounded
 	// deletion must leave them untouched and must not try to download them.
 	var policy mediaArtifactPolicy
@@ -383,7 +395,7 @@ func TestPan115CatalogDeletionQueuesArtifactsBeforePublishingRefresh(t *testing.
 	if policy.ScopeVersion != 1 || !policy.ScanPartial || policy.CleanupEligible || len(policy.EntryIDs) != 0 || len(policy.SourceAssetIDs) != 0 {
 		t.Fatalf("deletion expanded scope: %+v", policy)
 	}
-	if len(policy.DeletedManifestIDs) != 1 || policy.DeletedManifestIDs[0] != manifest.ID {
+	if !slices.Equal(policy.DeletedManifestIDs, []uint{manifest.ID, subtitleManifest.ID}) {
 		t.Fatalf("lost exact deletion membership: %+v", policy)
 	}
 	claimed, err := fixture.queue.Claim([]string{JobTypeMediaArtifact})
@@ -393,6 +405,9 @@ func TestPan115CatalogDeletionQueuesArtifactsBeforePublishingRefresh(t *testing.
 	result := NewMediaArtifactWorker(artifacts).Run(context.Background(), &providerWakeRuntime{}, *claimed)
 	if result.ErrorCode != "" || result.RetryAt != nil {
 		t.Fatalf("artifact result=%+v", result)
+	}
+	if err := fixture.service.db.First(&subtitleManifest, subtitleManifest.ID).Error; err != nil || subtitleManifest.Active {
+		t.Fatalf("deleted subtitle projection=%+v err=%v", subtitleManifest, err)
 	}
 	var publishedChange models.MediaLibraryChange
 	if err := fixture.service.db.First(&publishedChange, "library_id = ? AND revision = ?", change.LibraryID, change.Revision).Error; err != nil || publishedChange.State != models.MediaLibraryChangeReady || publishedChange.Sequence <= change.Sequence {

@@ -1494,16 +1494,15 @@ func (c *Client) DirectURL(ctx context.Context, request cloud.DirectURLRequest) 
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return cloud.TemporaryURL{}, cloud.Error(cloud.CodeResponseInvalid, false, errors.New("115 returned an invalid direct URL"))
 	}
-	// 115driver v1.3.5 returns the headers of the Cookie-authenticated API
-	// request that acquired the URL (including Cookie and Content-Type). Those
-	// are not CDN playback requirements and exposing them through TemporaryURL
-	// makes a safe 302 impossible. 115 playback URLs are bound only to the
-	// acquisition User-Agent, which the redirected client already sends again.
-	// Keep that semantic requirement explicit and discard the SDK's acquisition
-	// headers at the provider boundary.
+	// sdkAdapter separates response download credentials from account API
+	// headers. Preserve the actual requirements for reads and 302 capability
+	// checks; an ordinary UA-only link retains its existing direct-play behavior.
 	headers := make(http.Header)
 	if request.UserAgent != "" {
 		headers.Set("User-Agent", request.UserAgent)
+	}
+	if cookie := info.Header.Get("Cookie"); cookie != "" {
+		headers.Set("Cookie", cookie)
 	}
 	return cloud.TemporaryURL{URL: parsed.String(), Headers: headers, ExpiresAt: directURLExpiry(parsed, time.Now().UTC())}, nil
 }
@@ -1523,6 +1522,21 @@ func newDownloadHTTPClient() *http.Client {
 			for key := range request.Header {
 				if !strings.EqualFold(key, "User-Agent") && !strings.EqualFold(key, "Range") && !strings.EqualFold(key, "Accept-Encoding") {
 					request.Header.Del(key)
+				}
+			}
+			// A downurl Cookie belongs to its returned origin, not arbitrary
+			// hosts reached later. Restore it only on that exact origin.
+			sameOrigin := len(previous) > 0
+			for _, prior := range previous {
+				// validateDownloadURL permits HTTPS port 443 only, including
+				// its omitted default spelling.
+				if !strings.EqualFold(request.URL.Scheme, prior.URL.Scheme) || !strings.EqualFold(request.URL.Hostname(), prior.URL.Hostname()) {
+					sameOrigin = false
+				}
+			}
+			if sameOrigin {
+				if cookie := previous[0].Header.Get("Cookie"); cookie != "" {
+					request.Header.Set("Cookie", cookie)
 				}
 			}
 			return nil
@@ -1555,12 +1569,9 @@ func (c *Client) OpenRead(ctx context.Context, request cloud.ReadRequest) (cloud
 	if err := validateDownloadURL(httpRequest.URL); err != nil {
 		return cloud.ReadResult{}, cloud.Error(cloud.CodeResponseInvalid, false, err)
 	}
-	// 115 download URLs are bound only to the acquisition User-Agent. Never
-	// forward API cookies, Authorization or other acquisition headers to a CDN,
-	// even if a future SDK version puts them back into TemporaryURL.Headers.
-	if userAgent := strings.TrimSpace(temporary.Headers.Get("User-Agent")); userAgent != "" {
-		httpRequest.Header.Set("User-Agent", userAgent)
-	}
+	// These are the URL-specific requirements, separated from account API
+	// credentials by sdkAdapter. Keep them inside the Server read boundary.
+	httpRequest.Header = temporary.Headers.Clone()
 	httpRequest.Header.Set("Accept-Encoding", "identity")
 	if request.Offset > 0 {
 		httpRequest.Header.Set("Range", fmt.Sprintf("bytes=%d-", request.Offset))

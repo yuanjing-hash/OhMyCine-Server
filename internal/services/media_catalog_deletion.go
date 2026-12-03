@@ -52,12 +52,14 @@ type mediaCatalogDeletionSnapshot struct {
 	Version        int                        `json:"version"`
 	CatalogFence   *catalogDeletionFence      `json:"catalog_fence,omitempty"`
 	BoundaryDigest string                     `json:"boundary_digest"`
+	AssetDigest    string                     `json:"asset_digest,omitempty"`
 	LibraryRootID  string                     `json:"library_root_id,omitempty"`
 	Items          []mediaCatalogDeletionItem `json:"items"`
 }
 
 type mediaCatalogDeletionItem struct {
 	EntryID          uint      `json:"entry_id"`
+	SourceAssetID    uint      `json:"source_asset_id,omitempty"`
 	RelativePath     string    `json:"relative_path"`
 	ProviderItemID   string    `json:"provider_item_id,omitempty"`
 	ProviderParentID string    `json:"provider_parent_id,omitempty"`
@@ -68,10 +70,11 @@ type mediaCatalogDeletionItem struct {
 }
 
 type mediaCatalogDeletionState struct {
-	Version   int           `json:"version"`
-	Completed map[uint]bool `json:"completed"`
-	Removed   int           `json:"removed"`
-	Missing   int           `json:"missing"`
+	Version         int           `json:"version"`
+	Completed       map[uint]bool `json:"completed"`
+	CompletedAssets map[uint]bool `json:"completed_assets,omitempty"`
+	Removed         int           `json:"removed"`
+	Missing         int           `json:"missing"`
 }
 
 func (s *MediaLibraryService) PreviewCatalogDeletion(ctx context.Context, actor Actor, libraryID uint, workToken string, request RequestContext) (MediaCatalogDeletionPreviewResult, error) {
@@ -101,11 +104,13 @@ func (s *MediaLibraryService) previewCatalogDeletion(ctx context.Context, actor 
 	if len(entries) == 0 {
 		return MediaCatalogDeletionPreviewResult{}, appError(CodeNotFound, "媒体作品不存在", nil)
 	}
-	snapshot := mediaCatalogDeletionSnapshot{Version: 3, Title: catalogDeletionTitle(entries), CatalogFence: &write.Fence, BoundaryDigest: catalogDeletionBoundaryDigest(library, storage), Items: make([]mediaCatalogDeletionItem, 0, len(entries))}
+	planned := deletionItemsFromWrite(write)
+	snapshot := mediaCatalogDeletionSnapshot{Version: 4, Title: catalogDeletionTitle(entries), CatalogFence: &write.Fence, BoundaryDigest: catalogDeletionBoundaryDigest(library, storage), AssetDigest: catalogDeletionAssetDigest(write.Assets), Items: make([]mediaCatalogDeletionItem, 0, len(planned))}
 	missing := 0
+	missingPaths := map[string]bool{}
 	report := func() {
 		if progress != nil {
-			progress(MediaCatalogDeletionProgress{Phase: "preparing", Title: snapshot.Title, ProcessedFiles: len(snapshot.Items), TotalFiles: len(entries), MissingFiles: missing})
+			progress(MediaCatalogDeletionProgress{Phase: "preparing", Title: snapshot.Title, ProcessedFiles: len(snapshot.Items), TotalFiles: len(planned), MissingFiles: missing})
 		}
 	}
 	appendItem := func(item mediaCatalogDeletionItem) { snapshot.Items = append(snapshot.Items, item); report() }
@@ -116,22 +121,22 @@ func (s *MediaLibraryService) previewCatalogDeletion(ctx context.Context, actor 
 		if rootErr != nil {
 			return MediaCatalogDeletionPreviewResult{}, rootErr
 		}
-		for _, entry := range entries {
-			item := deletionItemFromEntry(entry)
-			target, resolveErr := catalogLocalDeletionTarget(root, entry.RelativePath)
+		for _, item := range planned {
+			target, resolveErr := catalogLocalDeletionTarget(root, item.RelativePath)
 			if resolveErr != nil {
 				return MediaCatalogDeletionPreviewResult{}, appError(CodeMediaCatalogDeletionChanged, "媒体文件路径越界", nil)
 			}
 			info, statErr := os.Lstat(target)
 			if errors.Is(statErr, os.ErrNotExist) {
 				missing++
+				missingPaths[item.RelativePath] = true
 				appendItem(item)
 				continue
 			}
 			if statErr != nil {
 				return MediaCatalogDeletionPreviewResult{}, appError(CodeMediaCatalogDeletionUnavailable, "暂时无法读取媒体文件，请重试", statErr)
 			}
-			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != entry.Size || (write.Head.Mode == "versioned" && !entry.ModifiedAt.IsZero() && !info.ModTime().Equal(entry.ModifiedAt)) || ensureSafeDirectoryPath(root, filepath.Dir(target), false) != nil {
+			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != item.Size || (write.Head.Mode == "versioned" && !item.ModifiedAt.IsZero() && !info.ModTime().Equal(item.ModifiedAt)) || ensureSafeDirectoryPath(root, filepath.Dir(target), false) != nil {
 				return MediaCatalogDeletionPreviewResult{}, appError(CodeMediaCatalogDeletionChanged, "待删除文件与当前目录记录不一致，请重新读取删除清单", nil)
 			}
 			appendItem(item)
@@ -153,18 +158,18 @@ func (s *MediaLibraryService) previewCatalogDeletion(ctx context.Context, actor 
 			return MediaCatalogDeletionPreviewResult{}, appError(CodeMediaCatalogDeletionChanged, "115 媒体库边界已变化", rootErr)
 		}
 		snapshot.LibraryRootID = root.ID
-		for _, entry := range entries {
-			item := deletionItemFromEntry(entry)
-			current, statErr := providerItemWithinRoot(ctx, reads, entry.ProviderID, root.ID)
+		for _, item := range planned {
+			current, statErr := providerItemWithinRoot(ctx, reads, item.ProviderItemID, root.ID)
 			if code, _ := cloudpkg.ErrorInfo(statErr); code == cloudpkg.CodeNotFound {
 				missing++
+				missingPaths[item.RelativePath] = true
 				appendItem(item)
 				continue
 			}
 			if ErrorCode(statErr) == CodeMediaCatalogDeletionUnavailable {
 				return MediaCatalogDeletionPreviewResult{}, statErr
 			}
-			if statErr != nil || current.IsDir || current.Size != entry.Size {
+			if statErr != nil || current.IsDir || current.Size != item.Size {
 				return MediaCatalogDeletionPreviewResult{}, appError(CodeMediaCatalogDeletionChanged, "115 待删除文件与当前目录记录不一致，请重新读取删除清单", statErr)
 			}
 			item.ProviderParentID, item.ProviderName, item.ProviderSHA1 = current.ParentID, current.Name, strings.TrimSpace(current.SHA1)
@@ -192,23 +197,31 @@ func (s *MediaLibraryService) previewCatalogDeletion(ctx context.Context, actor 
 		if err := saveCatalogDeletionPreviewTx(tx, &preview, snapshot); err != nil {
 			return err
 		}
-		return s.audit.Record(tx, &actor.User.ID, "media_catalog.deletion_preview", "media_library", fmt.Sprint(library.ID), "success", map[string]any{"work_hash": catalogWorkHash(workKey), "files": len(entries), "storage_type": storage.Type}, request)
+		// A resumed physical owner retains its original confirmation scope.
+		if err := json.Unmarshal([]byte(preview.SnapshotJSON), &snapshot); err != nil {
+			return err
+		}
+		return s.audit.Record(tx, &actor.User.ID, "media_catalog.deletion_preview", "media_library", fmt.Sprint(library.ID), "success", map[string]any{"work_hash": catalogWorkHash(workKey), "files": len(snapshot.Items), "storage_type": storage.Type}, request)
 	}); err != nil {
 		return MediaCatalogDeletionPreviewResult{}, err
 	}
-	paths := make([]string, 0, min(len(entries), 20))
+	paths := make([]string, 0, min(len(snapshot.Items), 20))
+	missing = 0
 	var total int64
-	for _, entry := range entries {
-		if len(paths) < 20 {
-			paths = append(paths, strings.TrimPrefix(filepath.ToSlash(entry.RelativePath), "/"))
+	for _, item := range snapshot.Items {
+		if missingPaths[item.RelativePath] {
+			missing++
 		}
-		total += max(entry.Size, 0)
+		if len(paths) < 20 {
+			paths = append(paths, strings.TrimPrefix(item.RelativePath, "/"))
+		}
+		total += max(item.Size, 0)
 	}
 	warnings := []string{"只会删除本次预览列出的当前媒体库文件；不会跨媒体库删除同名作品。"}
 	if storage.Type == models.StorageTypePan115 {
 		warnings = append(warnings, "115 文件会进入回收站，本操作不会自动清空回收站。")
 	}
-	return MediaCatalogDeletionPreviewResult{DeletionID: preview.ID, LibraryID: library.ID, LibraryName: library.Name, StorageType: storage.Type, Title: catalogDeletionTitle(entries), FileCount: len(entries), TotalBytes: total, RelativePaths: paths, STRMImpactCount: s.catalogSTRMImpact(library.ID, entries), MissingCount: missing, Warnings: warnings, ConfirmationToken: token, ExpiresAt: preview.ExpiresAt}, nil
+	return MediaCatalogDeletionPreviewResult{DeletionID: preview.ID, LibraryID: library.ID, LibraryName: library.Name, StorageType: storage.Type, Title: catalogDeletionTitle(entries), FileCount: len(snapshot.Items), TotalBytes: total, RelativePaths: paths, STRMImpactCount: s.catalogSTRMImpact(library.ID, entries), MissingCount: missing, Warnings: warnings, ConfirmationToken: token, ExpiresAt: preview.ExpiresAt}, nil
 }
 
 func (s *MediaLibraryService) ConfirmCatalogDeletion(ctx context.Context, actor Actor, libraryID uint, workToken, token string, request RequestContext) (MediaCatalogDeletionResult, error) {
@@ -246,15 +259,18 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 	}
 	var snapshot mediaCatalogDeletionSnapshot
 	var state mediaCatalogDeletionState
-	if json.Unmarshal([]byte(preview.SnapshotJSON), &snapshot) != nil || (snapshot.Version != 2 && snapshot.Version != 3) || json.Unmarshal([]byte(preview.StateJSON), &state) != nil || state.Version != 1 {
+	if json.Unmarshal([]byte(preview.SnapshotJSON), &snapshot) != nil || (snapshot.Version != 2 && snapshot.Version != 3 && snapshot.Version != 4) || json.Unmarshal([]byte(preview.StateJSON), &state) != nil || state.Version != 1 {
 		return MediaCatalogDeletionResult{}, appError(CodeMediaCatalogDeletionChanged, "删除预览损坏，请重新预览", nil)
 	}
 	if state.Completed == nil {
 		state.Completed = map[uint]bool{}
 	}
+	if state.CompletedAssets == nil {
+		state.CompletedAssets = map[uint]bool{}
+	}
 	report := func(phase string) {
 		if progress != nil {
-			progress(MediaCatalogDeletionProgress{DeletionID: preview.ID, Phase: phase, Title: snapshot.Title, ProcessedFiles: len(state.Completed), TotalFiles: len(snapshot.Items), RemovedFiles: state.Removed, MissingFiles: state.Missing})
+			progress(MediaCatalogDeletionProgress{DeletionID: preview.ID, Phase: phase, Title: snapshot.Title, ProcessedFiles: state.completedCount(), TotalFiles: len(snapshot.Items), RemovedFiles: state.Removed, MissingFiles: state.Missing})
 		}
 	}
 	report("deleting")
@@ -263,10 +279,13 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 		return MediaCatalogDeletionResult{}, err
 	}
 	library, storage, entries := write.Library, write.Storage, write.Entries
-	if (snapshot.CatalogFence == nil && write.Head.Mode == "versioned") || (snapshot.Version == 3 && snapshot.CatalogFence == nil) || (snapshot.CatalogFence != nil && *snapshot.CatalogFence != write.Fence) {
+	if snapshot.Version < 4 {
+		write.Assets = nil
+	}
+	if (snapshot.CatalogFence == nil && write.Head.Mode == "versioned") || (snapshot.Version >= 3 && snapshot.CatalogFence == nil) || (snapshot.CatalogFence != nil && *snapshot.CatalogFence != write.Fence) {
 		return MediaCatalogDeletionResult{}, appError(CodeMediaCatalogDeletionChanged, "媒体目录已变化，请重新预览", nil)
 	}
-	if storage.Type != preview.StorageType || snapshot.BoundaryDigest != catalogDeletionBoundaryDigest(library, storage) || catalogDeletionDigest(entries) != preview.EntryDigest || !snapshotMatchesEntries(snapshot.Items, entries) {
+	if storage.Type != preview.StorageType || snapshot.BoundaryDigest != catalogDeletionBoundaryDigest(library, storage) || catalogDeletionDigest(entries) != preview.EntryDigest || (snapshot.Version >= 4 && snapshot.AssetDigest != catalogDeletionAssetDigest(write.Assets)) || !snapshotMatchesDeletion(snapshot.Items, write) {
 		return MediaCatalogDeletionResult{}, appError(CodeMediaCatalogDeletionChanged, "媒体作品或文件清单已变化，请重新预览", nil)
 	}
 	defer s.abandonCatalogDeletion(&write)
@@ -322,7 +341,7 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 			return fail(rootErr)
 		}
 		for _, item := range snapshot.Items {
-			if state.Completed[item.EntryID] {
+			if state.completed(item) {
 				continue
 			}
 			if err := s.validateCatalogDeletion(ctx, write, false); err != nil {
@@ -343,7 +362,7 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 				state.Removed++
 				pruneEmptyStagingDirectories(root, filepath.Dir(target))
 			}
-			state.Completed[item.EntryID] = true
+			state.complete(item)
 			if persistErr := s.persistCatalogDeletionState(preview.ID, state); persistErr != nil {
 				return fail(persistErr)
 			}
@@ -371,7 +390,7 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 			return fail(errors.New("pan115 library root changed"))
 		}
 		for _, item := range snapshot.Items {
-			if state.Completed[item.EntryID] {
+			if state.completed(item) {
 				continue
 			}
 			if err := s.validateCatalogDeletion(ctx, write, false); err != nil {
@@ -389,7 +408,7 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 			} else {
 				state.Removed++
 			}
-			state.Completed[item.EntryID] = true
+			state.complete(item)
 			if persistErr := s.persistCatalogDeletionState(preview.ID, state); persistErr != nil {
 				return fail(persistErr)
 			}
@@ -402,12 +421,27 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 	var artifactScanID uint
 	changeReady := false
 	for _, item := range snapshot.Items {
-		if !state.Completed[item.EntryID] {
+		if !state.completed(item) {
 			return fail(ErrCatalogInvalid)
 		}
 	}
 	if err := s.commitCatalogDeletion(ctx, &write, func(tx *gorm.DB) error {
 		current := write.Entries
+		now := time.Now().UTC()
+		deletionRun := models.MediaLibraryScanRun{LibraryID: libraryID, Kind: "deletion", Status: "success", Partial: true, CheckpointJSON: "{}", StartedAt: now, FinishedAt: &now, CatalogPublishedAt: &now}
+		providerIDs := make([]string, 0, len(snapshot.Items))
+		for _, item := range snapshot.Items {
+			if item.ProviderItemID != "" {
+				providerIDs = append(providerIDs, item.ProviderItemID)
+			}
+		}
+		if storage.Type == models.StorageTypePan115 {
+			if err := freezeCloudCleanupDirectoriesTx(tx, &deletionRun, providerIDs); err != nil {
+				return err
+			}
+		}
+		cloudCleanup := mediaLibraryRequiresCloudCleanup(library, deletionRun, s.artifacts != nil)
+		requiresArtifacts = requiresArtifacts || cloudCleanup
 		var profile models.MediaClassificationProfile
 		if requiresArtifacts && write.Head.Mode != "versioned" {
 			if err := tx.First(&profile, library.ProfileID).Error; err != nil {
@@ -422,9 +456,16 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 			if err != nil {
 				return err
 			}
+			identities := make([]string, 0, len(current)+len(write.Assets))
 			for _, entry := range current {
+				identities = append(identities, fmt.Sprintf("entry:%d", entry.ID))
+			}
+			for _, asset := range write.Assets {
+				identities = append(identities, fmt.Sprintf("asset:%d", asset.ID))
+			}
+			for _, identity := range identities {
 				var manifests []models.MediaArtifact
-				if err := tx.Where("library_id = ? AND source_identity = ? AND managed = ?", libraryID, fmt.Sprintf("entry:%d", entry.ID), true).Find(&manifests).Error; err != nil {
+				if err := tx.Where("library_id = ? AND source_identity = ? AND managed = ?", libraryID, identity, true).Find(&manifests).Error; err != nil {
 					return err
 				}
 				for _, manifest := range manifests {
@@ -441,6 +482,16 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 			paths = append(paths, entry.RelativePath)
 			if entry.RecognitionID != nil {
 				recognitionIDs = append(recognitionIDs, *entry.RecognitionID)
+			}
+		}
+		assetIDs := make([]uint, 0, len(write.Assets))
+		for _, asset := range write.Assets {
+			assetIDs = append(assetIDs, asset.ID)
+			paths = append(paths, asset.RelativePath)
+		}
+		if len(assetIDs) > 0 && write.Head.Mode != "versioned" {
+			if err := tx.Model(&models.MediaLibrarySourceAsset{}).Where("library_id=? AND id IN ?", libraryID, assetIDs).Updates(map[string]any{"active": false, "updated_at": now}).Error; err != nil {
+				return err
 			}
 		}
 		if len(ids) > 0 {
@@ -477,33 +528,52 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 			return err
 		}
 		generation = updated.ArtifactGeneration
+		deletionRun.Generation = generation
 		if requiresArtifacts && write.Head.Mode == "versioned" {
 			if _, err := s.artifacts.BindCatalogGenerationChangesTx(tx, libraryID, generation, write.ArtifactChanges); err != nil {
 				return err
 			}
-		} else if requiresArtifacts {
-			now := time.Now().UTC()
-			shared, err := pruneDeletedEmptyRecognitionsTx(tx, library, storage, profile, deletedScopes)
-			if err != nil {
-				return err
-			}
+		}
+		if requiresArtifacts && (write.Head.Mode != "versioned" || cloudCleanup) {
 			fingerprint, err := artifactBatchSourceFingerprint(tx, library)
 			if err != nil {
 				return err
 			}
-			checkpoint := batchArtifactCheckpoint{Version: 1, Pending: true, SourceFingerprint: fingerprint, DeletedManifestIDs: append(deletedManifests, shared...)}
+			checkpoint := batchArtifactCheckpoint{Version: 1, Pending: true, SourceFingerprint: fingerprint}
+			if write.Head.Mode != "versioned" {
+				shared, err := pruneDeletedEmptyRecognitionsTx(tx, library, storage, profile, deletedScopes)
+				if err != nil {
+					return err
+				}
+				checkpoint.DeletedManifestIDs = append(deletedManifests, shared...)
+			}
 			raw, err := json.Marshal(checkpoint)
 			if err != nil {
 				return err
 			}
-			run := models.MediaLibraryScanRun{LibraryID: libraryID, Generation: generation, Kind: "deletion", Status: "success", Partial: true, CheckpointJSON: string(raw), StartedAt: now, FinishedAt: &now}
-			if err := freezeDeletedWorkGuards(&run, deletedScopes); err != nil {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(deletionRun.CheckpointJSON), &fields); err != nil {
 				return err
 			}
-			if err := tx.Create(&run).Error; err != nil {
+			var batchFields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &batchFields); err != nil {
 				return err
 			}
-			artifactScanID = run.ID
+			for key, value := range batchFields {
+				fields[key] = value
+			}
+			raw, err = json.Marshal(fields)
+			if err != nil {
+				return err
+			}
+			deletionRun.CheckpointJSON = string(raw)
+			if err := freezeDeletedWorkGuards(&deletionRun, deletedScopes); err != nil {
+				return err
+			}
+			if err := tx.Create(&deletionRun).Error; err != nil {
+				return err
+			}
+			artifactScanID = deletionRun.ID
 		}
 		if s.changes != nil {
 			change, changeErr := s.changes.RecordTx(tx, libraryID, updated.DirtyGeneration, models.MediaLibraryChangeRemoval, !requiresArtifacts)
@@ -522,7 +592,7 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 		if err := SettleCatalogPhysicalWriteTx(tx, physicalPermit, nil); err != nil {
 			return err
 		}
-		return s.audit.Record(tx, &actor.User.ID, "media_catalog.deletion_confirm", "media_library", fmt.Sprint(libraryID), "success", map[string]any{"work_hash": catalogWorkHash(workKey), "files": len(ids), "removed": state.Removed, "missing": state.Missing, "storage_type": storage.Type}, request)
+		return s.audit.Record(tx, &actor.User.ID, "media_catalog.deletion_confirm", "media_library", fmt.Sprint(libraryID), "success", map[string]any{"work_hash": catalogWorkHash(workKey), "files": len(snapshot.Items), "removed": state.Removed, "missing": state.Missing, "storage_type": storage.Type}, request)
 	}); err != nil {
 		return fail(err)
 	}
@@ -545,6 +615,36 @@ func (s *MediaLibraryService) confirmCatalogDeletion(ctx context.Context, actor 
 
 func deletionItemFromEntry(entry models.MediaLibraryEntry) mediaCatalogDeletionItem {
 	return mediaCatalogDeletionItem{EntryID: entry.ID, RelativePath: filepath.ToSlash(entry.RelativePath), ProviderItemID: entry.ProviderID, Size: entry.Size, ModifiedAt: entry.ModifiedAt.UTC()}
+}
+
+func deletionItemsFromWrite(write catalogDeletionWrite) []mediaCatalogDeletionItem {
+	items := make([]mediaCatalogDeletionItem, 0, len(write.Entries)+len(write.Assets))
+	for _, entry := range write.Entries {
+		items = append(items, deletionItemFromEntry(entry))
+	}
+	for _, asset := range write.Assets {
+		items = append(items, mediaCatalogDeletionItem{SourceAssetID: asset.ID, RelativePath: filepath.ToSlash(asset.RelativePath), ProviderItemID: asset.ProviderID, Size: asset.Size, ModifiedAt: asset.ModifiedAt.UTC()})
+	}
+	return items
+}
+
+func (state mediaCatalogDeletionState) completed(item mediaCatalogDeletionItem) bool {
+	if item.SourceAssetID != 0 {
+		return state.CompletedAssets[item.SourceAssetID]
+	}
+	return state.Completed[item.EntryID]
+}
+
+func (state mediaCatalogDeletionState) complete(item mediaCatalogDeletionItem) {
+	if item.SourceAssetID != 0 {
+		state.CompletedAssets[item.SourceAssetID] = true
+	} else {
+		state.Completed[item.EntryID] = true
+	}
+}
+
+func (state mediaCatalogDeletionState) completedCount() int {
+	return len(state.Completed) + len(state.CompletedAssets)
 }
 func catalogDeletionTitle(entries []models.MediaLibraryEntry) string {
 	if len(entries) == 0 {
@@ -592,20 +692,23 @@ func optionalInt64String(value *int64) string {
 	}
 	return fmt.Sprint(*value)
 }
-func snapshotMatchesEntries(items []mediaCatalogDeletionItem, entries []models.MediaLibraryEntry) bool {
-	if len(items) != len(entries) {
+func snapshotMatchesDeletion(items []mediaCatalogDeletionItem, write catalogDeletionWrite) bool {
+	planned := deletionItemsFromWrite(write)
+	if len(items) != len(planned) {
 		return false
 	}
-	byID := make(map[uint]models.MediaLibraryEntry, len(entries))
-	for _, entry := range entries {
-		byID[entry.ID] = entry
+	type identity struct{ entry, asset uint }
+	byID := make(map[identity]mediaCatalogDeletionItem, len(planned))
+	for _, item := range planned {
+		byID[identity{item.EntryID, item.SourceAssetID}] = item
 	}
 	for _, item := range items {
-		entry, ok := byID[item.EntryID]
-		if !ok || filepath.ToSlash(entry.RelativePath) != item.RelativePath || entry.ProviderID != item.ProviderItemID || entry.Size != item.Size || entry.ModifiedAt.UTC().UnixNano() != item.ModifiedAt.UTC().UnixNano() {
+		key := identity{item.EntryID, item.SourceAssetID}
+		current, ok := byID[key]
+		if !ok || current.RelativePath != item.RelativePath || current.ProviderItemID != item.ProviderItemID || current.Size != item.Size || current.ModifiedAt.UTC().UnixNano() != item.ModifiedAt.UTC().UnixNano() {
 			return false
 		}
-		delete(byID, item.EntryID)
+		delete(byID, key)
 	}
 	return true
 }

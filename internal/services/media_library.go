@@ -1379,9 +1379,26 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 		if s.db.First(&library, id).Error != nil || !library.Enabled {
 			return
 		}
+		var listener MediaLibraryListener
 		if library.BaselineGeneration == 0 {
 			_ = s.setStatus(id, models.MediaLibraryStatusInitializing, "", nil)
-			if _, err := s.reconcile(ctx, id, "initial"); err != nil {
+			var err error
+			if source.Type == models.StorageTypeLocal {
+				// Capture changes during the initial scan. This listener has no
+				// baseline yet, so it drains captured paths without a second full scan.
+				var backend MediaLibraryBackend
+				backend, err = s.backends.Get(source.Type)
+				if err == nil {
+					listener, err = backend.OpenListener(ctx, library, source, wake, pending)
+				}
+			}
+			if err == nil {
+				_, err = s.reconcile(ctx, id, "initial")
+			}
+			if err != nil {
+				if listener != nil {
+					_ = listener.Close()
+				}
 				next := time.Now().UTC().Add(delay)
 				_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
 				if !waitForRetry(ctx, delay) {
@@ -1395,10 +1412,16 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 		_ = s.setStatus(id, models.MediaLibraryStatusAttachingListener, "", nil)
 		var storage models.Storage
 		if s.db.First(&storage, library.StorageID).Error != nil {
+			if listener != nil {
+				_ = listener.Close()
+			}
 			return
 		}
 		backend, err := s.backends.Get(storage.Type)
 		if err != nil {
+			if listener != nil {
+				_ = listener.Close()
+			}
 			next := time.Now().UTC().Add(delay)
 			_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
 			if !waitForRetry(ctx, delay) {
@@ -1407,7 +1430,9 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 			delay = nextRetryDelay(delay)
 			continue
 		}
-		listener, err := backend.OpenListener(ctx, library, storage, wake, pending)
+		if listener == nil {
+			listener, err = backend.OpenListener(ctx, library, storage, wake, pending)
+		}
 		if err != nil {
 			next := time.Now().UTC().Add(delay)
 			_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
@@ -1429,9 +1454,8 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 				continue
 			}
 		}
-		// Listener attachment never authorizes an unscoped catch-up scan.
-		// Provider deliveries are hydrated above; local change scopes remain
-		// explicit failures until their watcher can provide bounded paths.
+		// Cloud deliveries stay scoped. A local listener with an existing
+		// baseline coalesces one recovery scan for the detached interval.
 		_ = s.sweepIngest(ctx, id)
 		_ = s.setStatus(id, models.MediaLibraryStatusListening, "", nil)
 		_ = listener.Run(ctx, func(reconcileCtx context.Context, reason string) error {
@@ -1487,6 +1511,15 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 		_ = listener.Close()
 		if ctx.Err() != nil {
 			return
+		}
+		if storage.Type == models.StorageTypeLocal {
+			// A closed/broken watcher is reopened, with recovery covering its gap.
+			// Back off even for a clean channel closure to avoid a restart loop.
+			next := time.Now().UTC().Add(delay)
+			_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
+			if !waitForRetry(ctx, delay) {
+				return
+			}
 		}
 	}
 }

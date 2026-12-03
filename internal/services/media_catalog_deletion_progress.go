@@ -39,7 +39,7 @@ func (s *MediaLibraryService) CatalogDeletionStatus(ctx context.Context, actor A
 	if json.Unmarshal([]byte(preview.SnapshotJSON), &snapshot) != nil || json.Unmarshal([]byte(preview.StateJSON), &state) != nil {
 		return MediaCatalogDeletionProgress{}, appError(CodeMediaCatalogDeletionUnavailable, "暂时无法读取删除进度", nil)
 	}
-	result := MediaCatalogDeletionProgress{DeletionID: preview.ID, Phase: "ready", Title: snapshot.Title, ProcessedFiles: len(state.Completed), TotalFiles: len(snapshot.Items), RemovedFiles: state.Removed, MissingFiles: state.Missing}
+	result := MediaCatalogDeletionProgress{DeletionID: preview.ID, Phase: "ready", Title: snapshot.Title, ProcessedFiles: state.completedCount(), TotalFiles: len(snapshot.Items), RemovedFiles: state.Removed, MissingFiles: state.Missing}
 	switch {
 	case preview.ConsumedAt != nil:
 		result.Phase = "completed"
