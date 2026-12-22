@@ -106,6 +106,29 @@ describe('media organization presentation', () => {
     expect(transferDeletionLabels.record_source_and_library).toContain('源文件和媒体库文件')
   })
 
+  it('requeues the original cancelled import only when the Server allows it', async () => {
+    vi.stubGlobal('WebSocket', class { close() {} })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    route.query = { scope: 'history', task: 'ready' }
+    const ready = { ...summary, owner_id: 7, id: 'ready', job_id: 'transfer-job', job_status: 'cancelled', can_retry_import: true, display_name: '第1集', transfer_mode: 'move', library_name: '媒体库' }
+    const blocked = { ...ready, id: 'other', can_retry_import: false, retry_import_hint: '来源年份与订阅不符' }
+    vi.mocked(api).mockImplementation(async path => {
+      if (path.startsWith('/api/v1/transfers?')) return { list: [ready, blocked], total: 2, stats: {}, filter_options: { libraries: [], categories: [] } }
+      if (path === '/api/v1/transfers/ready') return { ...ready, job: {}, timeline: [], attempts: [] }
+      if (path === '/api/v1/jobs/transfer-job/retry') return { status: 'queued' }
+      throw new Error(path)
+    })
+    wrapper = mount(OrganizationView, { global: { stubs: { RouterLink: true, MediaReorganizationDialog: true, TransferDeletionDialog: true, ClearHistoryButton: true } } })
+    await flushPromises()
+    const rows = wrapper.findAll('.organization-table tbody tr')
+    expect(rows[0]!.text()).toContain('重新入库')
+    expect(rows[1]!.text()).toContain(blocked.retry_import_hint)
+    expect(rows[1]!.text()).not.toContain('重新入库')
+    await wrapper.get('.organization-drawer').findAll('button').find(button => button.text() === '重新入库')!.trigger('click')
+    await flushPromises()
+    expect(vi.mocked(api).mock.calls.filter(([, options]) => options?.method === 'POST').map(([path]) => path)).toEqual(['/api/v1/jobs/transfer-job/retry'])
+  })
+
   it('keeps measured single-file upload, old-operation recovery and Server history consistent across table and detail', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-11-11T02:00:00Z'))

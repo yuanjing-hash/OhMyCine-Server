@@ -217,6 +217,55 @@ func TestFollowUnavailableSeasonPreservesPositivesAndWaitsWithZeroDeclaredCount(
 	}
 }
 
+func TestCancelledImportReleasesEpisodesWithoutReplayingSelection(t *testing.T) {
+	f := newLegacyFollowIdentityFixture(t)
+	db, sub := f.queue.db, f.task.FollowSubscriptionID
+	if err := db.Model(&models.FollowSubscription{}).Where("id=?", sub).Updates(map[string]any{"status": models.FollowStatusActive, "lifecycle_revision": 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, claim := f.retry(t)
+	if result.ErrorCode != "" || result.RetryAt != nil {
+		t.Fatalf("download recovery: %+v", result)
+	}
+	if err := f.queue.Complete(claim.Job.ID, claim.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	var transfer models.TransferTask
+	if err := db.First(&transfer, "download_task_id=?", f.task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"cancel", "retry", "cancel"} {
+		if _, err := f.queue.Control(f.actor, transfer.JobID, action, RequestContext{}); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		var episode models.FollowEpisodeClaim
+		if err := db.First(&episode, "subscription_id=? AND episode_number=11", sub).Error; err != nil || (episode.DownloadTaskID != nil) != (action == "retry") {
+			t.Fatalf("%s claim=%+v err=%v", action, episode, err)
+		}
+	}
+	// Simulate the stale attachment left by an older cancel.
+	if err := db.Model(&models.FollowEpisodeClaim{}).Where("subscription_id=?", sub).Updates(map[string]any{"state": "downloading", "download_task_id": f.task.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	worker := NewFollowSearchWorker(NewFollowService(db, f.queue.audit, f.queue, nil, nil), nil)
+	missing, err := worker.excludeClaimedDownloads(context.Background(), sub, map[[2]int]struct{}{{1, 11}: {}})
+	if err != nil || len(missing) != 1 {
+		t.Fatalf("cancelled import still occupied episode: %v %v", missing, err)
+	}
+	run := models.FollowRun{ID: "original-run", LifecycleRevision: 1}
+	candidate := followCandidate{Season: 1, Fingerprint: f.task.FollowResourceFingerprint}
+	if ok, _, err := worker.reserveEpisodes(run, sub, candidate, []int{11}); ok || err != errFollowImportCancelled {
+		t.Fatalf("cancelled selection replayed: %v %v", ok, err)
+	}
+	candidate.Fingerprint = "replacement"
+	if ok, _, err := worker.reserveEpisodes(run, sub, candidate, []int{11}); !ok || err != nil {
+		t.Fatalf("replacement blocked: %v %v", ok, err)
+	}
+	if _, err := f.queue.Control(f.actor, transfer.JobID, "retry", RequestContext{}); ErrorCode(err) != CodeQueueStateConflict {
+		t.Fatalf("retry replaced a new reservation: %v", err)
+	}
+}
+
 func TestCompletedFollowRecoveryIgnoresUnrelatedFailedPackReservation(t *testing.T) {
 	f := newLegacyFollowIdentityFixture(t)
 	now := time.Now().UTC()

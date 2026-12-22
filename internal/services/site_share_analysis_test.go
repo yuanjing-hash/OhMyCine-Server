@@ -87,6 +87,20 @@ func TestShareAnalysisDoesNotBindSameNameMovieFromConflictingYear(t *testing.T) 
 	}
 }
 
+func TestShareAnalysisSeparatesTVEditionsAndKeepsLaterSeasons(t *testing.T) {
+	s := NewSiteService(nil, nil, nil, nil, zerolog.Nop())
+	year, season := 2026, 1
+	identity := &siteShareIdentity{TMDBID: 100, MediaType: "tv", Title: "雪中悍刀行", Year: &year, Season: &season}
+	entries := analysisEntries("雪中悍刀行 (2021)/雪中悍刀行.S01E01.mkv", "雪中悍刀行 (2026)/雪中悍刀行.S01E02.mkv", "雪中悍刀行 (2028)/雪中悍刀行.S02E01.mkv")
+	analysis, files := s.analyzeShareEntries(context.Background(), Actor{}, siteResultClaim{SearchIdentity: identity}, entries)
+	preview := siteContentPreview{AnalysisFiles: files, Summary: ContentPreviewSummary{Complete: true, Analysis: analysis}}
+	first := selectMissingContent(preview, identity, 1, []int{1, 2}, SubtitlePolicy{})
+	later := selectMissingContent(preview, identity, 2, []int{1}, SubtitlePolicy{})
+	if !reflect.DeepEqual(first.Episodes, []int{2}) || !reflect.DeepEqual(later.Episodes, []int{1}) {
+		t.Fatalf("first=%v later=%v groups=%+v", first.Episodes, later.Episodes, analysis.Groups)
+	}
+}
+
 func TestShareAnalysisMetadataAndGroupBudgetsRetainReadFacts(t *testing.T) {
 	s := NewSiteService(nil, nil, nil, nil, zerolog.Nop())
 	paths := []string{}

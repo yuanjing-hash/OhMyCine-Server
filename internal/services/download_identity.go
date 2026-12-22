@@ -49,6 +49,23 @@ func invalidDownloadIdentityReason(stage, reason string) error {
 	return appError(CodeTransferMediaUnrecognized, message, &downloadIdentityFailure{Stage: stage, Reason: reason})
 }
 
+// Older automatic jobs could inherit a different edition's ID. Check only
+// the files selected for this transfer, leaving manual corrections intact.
+func transferSourceYearConflict(manifest downloadpkg.Manifest, download models.DownloadTask) (sourceYear int, conflict bool) {
+	if download.IdentityLocked || download.ScrapeMediaType != "tv" || download.ScrapeYear == nil {
+		return 0, false
+	}
+	identity := &siteShareIdentity{Title: download.ScrapeTitle, MediaType: download.ScrapeMediaType, Year: download.ScrapeYear, Season: download.ScrapeSeason}
+	claim := siteResultClaim{SearchIdentity: identity}
+	for _, file := range manifest.Files {
+		facts, ok := shareFileFacts(SiteSharePreviewEntry{Path: file.RelativePath}, claim)
+		if ok && identity.conflictsWithTVYear(facts.Year, facts.Season) {
+			return *facts.Year, true
+		}
+	}
+	return 0, false
+}
+
 // The versioned identity owns provenance and lock semantics. Legacy override
 // columns are only an exact-ID/routing projection, not proof of a user action.
 func downloadCanonicalIdentityBinding(task models.DownloadTask) (*DownloadRecognitionIdentity, error) {

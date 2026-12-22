@@ -285,7 +285,7 @@ func TestTransferOrganizationProjectsLatestRemoteNodeStage(t *testing.T) {
 func float64Pointer(value float64) *float64 { return &value }
 
 func TestTransferOrganizationRetryAndCancellationUseJobStatus(t *testing.T) {
-	queue, actor, download, _, _ := transferFixture(t, models.MediaLibraryTransferCopy, models.MediaLibraryConflictOverwrite, false)
+	queue, actor, download, _, destination := transferFixture(t, models.MediaLibraryTransferCopy, models.MediaLibraryConflictOverwrite, false)
 	actor.Permissions[authz.PermissionTransfersReadAll] = struct{}{}
 	service := NewTransferService(queue.db, queue.audit, queue, zerolog.Nop())
 	manifest := downloadpkg.Manifest{Name: "Movie.2024", Complete: true, Files: []downloadpkg.File{{RelativePath: "Movie.2024.mkv", Size: minimumAutomaticTransferVideoBytes}}}
@@ -329,12 +329,66 @@ func TestTransferOrganizationRetryAndCancellationUseJobStatus(t *testing.T) {
 		t.Fatalf("failed message=%q err=%v", detail.LastErrorMessage, err)
 	}
 
-	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Updates(map[string]any{"status": models.JobStatusCancelled, "last_error_code": "transfer_state_persist_failed", "last_error_message": "网盘暂时不可用，云端整理将自动重试"}).Error; err != nil {
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", download.JobID).Update("status", models.JobStatusCompleted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.Control(actor, transfer.JobID, "cancel", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Updates(map[string]any{"last_error_code": "transfer_state_persist_failed", "last_error_message": "网盘暂时不可用，云端整理将自动重试"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	cancelled, err := service.List(actor, TransferListFilter{Status: "cancelled", Page: 1, PageSize: 20})
-	if err != nil || cancelled.Total != 1 || cancelled.Stats.Processing != 0 || cancelled.Stats.Failed != 0 || cancelled.List[0].LastErrorMessage != "Server 未能保存整理进度" {
+	if err != nil || cancelled.Total != 1 || cancelled.Stats.Processing != 0 || cancelled.Stats.Failed != 0 || cancelled.List[0].LastErrorMessage != "Server 未能保存整理进度" || !cancelled.List[0].CanRetryImport {
 		t.Fatalf("cancelled page=%+v err=%v", cancelled, err)
+	}
+	actor.Permissions[authz.PermissionDownloadsReadAll] = struct{}{}
+	downloads := &DownloadService{db: queue.db, queue: queue}
+	history, total, err := downloads.ListScoped(actor, DownloadListScopeHistory, 20)
+	if err != nil || total != 1 || len(history) != 1 || history[0].ID != download.ID || !history[0].CanRetryImport {
+		t.Fatalf("cancelled transfer download history=%+v err=%v", history, err)
+	}
+	retry, err := queue.Control(actor, transfer.JobID, "retry", RequestContext{})
+	if err != nil || retry.Status != models.JobStatusQueued || retry.CancellationRequested {
+		t.Fatalf("retry=%+v err=%v", retry, err)
+	}
+	claim, err = queue.Claim([]string{"transfer", "download"})
+	if err != nil || claim == nil || claim.Job.ID != transfer.JobID {
+		t.Fatalf("expected original transfer only, claim=%+v err=%v", claim, err)
+	}
+	result = NewTransferWorker(service).Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if data, err := os.ReadFile(destination); result.ErrorCode != "" || err != nil || string(data) != "video-data" {
+		t.Fatalf("retry outcome=%+v err=%v", result, err)
+	}
+}
+
+func TestTransferRetryExplainsConflictingFollowEdition(t *testing.T) {
+	f := newTerminalTransferFixture(t, "other-edition")
+	f.actor.Permissions[authz.PermissionDiscoveryRead] = struct{}{}
+	f.actor.Permissions[authz.PermissionMediaLibrariesRead] = struct{}{}
+	f.actor.Permissions[authz.PermissionDownloadsCreate] = struct{}{}
+	f.actor.Permissions[authz.PermissionTransfersReadAll] = struct{}{}
+	persistFixtureAuthority(t, f.queue.db, f.actor)
+	if err := f.queue.db.Model(&models.DownloadTask{}).Where("id=?", f.transfer.DownloadTaskID).Updates(map[string]any{
+		"scrape_title": "雪中悍刀行", "scrape_media_type": "tv", "scrape_year": 2026, "scrape_season": 1, "follow_subscription_id": "animation",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.queue.db.Model(&f.transfer).Update("manifest_json", `{"Complete":true,"Files":[{"relative_path":"雪中悍刀行 (2021)/雪中悍刀行.S01E01.mkv"}]}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := NewTransferService(f.queue.db, f.queue.audit, f.queue, zerolog.Nop())
+	for _, status := range []string{models.JobStatusCancelled, models.JobStatusFailed} {
+		if err := f.queue.db.Model(&f.job).Update("status", status).Error; err != nil {
+			t.Fatal(err)
+		}
+		item, err := service.Get(f.actor, f.transfer.ID)
+		if err != nil || item.CanRetryImport || !strings.Contains(item.RetryImportHint, "2021") || !strings.Contains(item.RetryImportHint, "2026") {
+			t.Fatalf("status=%s item=%+v err=%v", status, item.TransferSummary, err)
+		}
+		if _, err := f.queue.Control(f.actor, f.job.ID, "retry", RequestContext{}); ErrorCode(err) != CodeQueueStateConflict || err.Error() != item.RetryImportHint {
+			t.Fatalf("status=%s retry error=%v", status, err)
+		}
 	}
 }
 

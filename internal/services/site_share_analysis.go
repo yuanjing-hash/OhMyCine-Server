@@ -172,12 +172,22 @@ func shareTitlesAgree(left, right string, identity *siteShareIdentity) bool {
 	return identitySearchKey(left) == identitySearchKey(right) || shareTitleMatchesIdentity(left, identity) && shareTitleMatchesIdentity(right, identity)
 }
 
+// A later season can name its own air year instead of the series premiere.
+// Neither season one nor a regular season predating the series has that ambiguity.
+func (identity *siteShareIdentity) conflictsWithTVYear(year, season *int) bool {
+	if identity == nil || identity.MediaType != "tv" || identity.Year == nil || year == nil || season == nil || *season < 1 {
+		return false
+	}
+	return *year < *identity.Year || *season == 1 && *year != *identity.Year
+}
+
 func shareGroupMatchesIdentity(group SiteShareAnalysisGroup, identity *siteShareIdentity) bool {
 	if !shareTitleMatchesIdentity(group.Title, identity) || group.MediaType != identity.MediaType {
 		return false
 	}
-	// Keep the existing movie-year tolerance. A TV first-air year is not the
-	// release year of every later season and cannot be used as that gate.
+	if group.MediaType == "tv" {
+		return !identity.conflictsWithTVYear(group.Year, group.Season)
+	}
 	return group.MediaType != "movie" || group.Year == nil || identity.Year == nil || absInt(*group.Year-*identity.Year) <= 1
 }
 

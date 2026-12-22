@@ -68,6 +68,9 @@ func finalizeTerminalNoIOCatalogJobTx(tx *gorm.DB, jobID string) error {
 		}
 	}
 
+	if transferTaskID != "" && job.Status == models.JobStatusCancelled {
+		return releaseCancelledTransferClaims(tx, "", transferTaskID, *job.FinishedAt)
+	}
 	return nil
 }
 

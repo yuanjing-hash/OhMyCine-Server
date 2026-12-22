@@ -43,7 +43,9 @@ func (s *DownloadService) RetargetCompletedImport(ctx context.Context, actor Act
 	switch task.SourceOrigin {
 	case models.DownloadSourceOriginShare:
 		sourceKind = downloadpkg.SourcePan115Share
-		if task.ProviderType == models.DownloaderTypeQuarkShare { sourceKind = downloadpkg.SourceQuarkShare }
+		if task.ProviderType == models.DownloaderTypeQuarkShare {
+			sourceKind = downloadpkg.SourceQuarkShare
+		}
 	case models.DownloadSourceOriginProviderIngest:
 		sourceKind = downloadpkg.SourceProviderItem
 	}
@@ -70,6 +72,11 @@ func (s *DownloadService) RetargetCompletedImport(ctx context.Context, actor Act
 	var selectedManifest downloadpkg.Manifest
 	if err := json.Unmarshal([]byte(transfer.ManifestJSON), &selectedManifest); err != nil || len(selectedManifest.Files) == 0 {
 		return DownloadTaskSummary{}, appError(CodeInvalidRequest, "已完成文件清单不可用，不能安全修改目标", err)
+	}
+	if task.FollowSubscriptionID != "" {
+		if hint := transferYearConflictHint(selectedManifest, task); hint != "" {
+			return DownloadTaskSummary{}, appError(CodeQueueStateConflict, hint, nil)
+		}
 	}
 
 	// Preserve the already verified work identity while reclassifying it with

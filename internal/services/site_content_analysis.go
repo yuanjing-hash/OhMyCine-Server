@@ -184,6 +184,13 @@ func (s *SiteService) recognizeContentGroups(ctx context.Context, actor Actor, c
 				group.ErrorCode = ErrorCode(err)
 				return
 			}
+			// A title-only fallback may return the requested edition again. Keep
+			// the source year until the lookup identifies a different work.
+			identity := claim.SearchIdentity
+			if identity.conflictsWithTVYear(group.Year, group.Season) && summary.MediaType == "tv" && summary.TMDBID != nil && *summary.TMDBID == identity.TMDBID {
+				group.ErrorCode = CodeSiteResultIdentityMismatch
+				return
+			}
 			group.Status, group.IdentityStatus, group.TMDBID, group.ErrorCode, group.PosterURL = summary.Status, summary.IdentityStatus, summary.TMDBID, summary.ErrorCode, summary.PosterURL
 			if summary.Status == mediaRecognitionStatusMatched {
 				group.Title, group.MediaType, group.Year = summary.Title, summary.MediaType, summary.Year
