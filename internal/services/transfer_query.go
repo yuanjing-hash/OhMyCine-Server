@@ -409,12 +409,36 @@ func (s *TransferService) projectUploadRetryAction(actor Actor, row *transferPro
 	row.UploadRetryVersion = 0
 }
 
+// Older workers embedded a retry promise in the persisted reason, even on the
+// last attempt. Scheduling is reported by job status and next_attempt_at.
+func transferFailureReason(code, message string) string {
+	switch message {
+	case "网盘暂时不可用，云端整理将自动重试", "网盘触发接口限流，云端整理将自动重试":
+		return cloudTransferFailureMessage(code)
+	case "正在核对原传输节点的完成回执，将仅重试本批次":
+		return "原传输节点的完成回执尚未确认"
+	}
+	if reason, ok := strings.CutSuffix(message, "将自动重试"); ok {
+		if strings.HasSuffix(reason, "，") {
+			return strings.TrimSuffix(reason, "，")
+		}
+		return reason + "未完成"
+	}
+	return strings.TrimSuffix(message, "，将仅重试本批次")
+}
+
+func projectTransferAttemptErrors(attempts []models.JobAttempt) {
+	for i := range attempts {
+		attempts[i].SafeErrorMessage = transferFailureReason(attempts[i].SafeErrorCode, attempts[i].SafeErrorMessage)
+	}
+}
+
 func finalizeTransferProjection(row *transferProjectionRow) {
 	row.LastErrorCode = row.JobErrorCode
 	if row.LastErrorCode == "" {
 		row.LastErrorCode = row.TransferErrorCode
 	}
-	row.LastErrorMessage = row.JobErrorMessage
+	row.LastErrorMessage = transferFailureReason(row.LastErrorCode, row.JobErrorMessage)
 	if row.ExecutionLocation != models.NodeLocationRemote {
 		return
 	}

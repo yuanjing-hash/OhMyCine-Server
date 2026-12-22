@@ -309,11 +309,31 @@ func TestTransferOrganizationRetryAndCancellationUseJobStatus(t *testing.T) {
 		t.Fatalf("failed page=%+v err=%v", failed, err)
 	}
 
-	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Update("status", models.JobStatusCancelled).Error; err != nil {
+	if err := queue.db.Model(&models.QueuePolicy{}).Where("job_type = ?", "transfer").Update("max_attempts", 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	claim, err := queue.Claim([]string{"transfer"})
+	if err != nil || claim == nil {
+		t.Fatalf("claim=%+v err=%v", claim, err)
+	}
+	result := NewTransferWorker(service).cloudFailure(transfer, cloudTransferError("transfer_write_admission_failed", true, fmt.Errorf("private cause")))
+	if result.RetryAt == nil || result.ErrorMessage != "Server 未能取得媒体库写入许可" {
+		t.Fatalf("admission result=%+v", result)
+	}
+	status, err := queue.scheduleRetry(transfer.JobID, claim.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt)
+	if err != nil || status != models.JobStatusFailed {
+		t.Fatalf("retry status=%q err=%v", status, err)
+	}
+	detail, err := service.Get(actor, transfer.ID)
+	if err != nil || detail.RetryAt != nil || detail.LastErrorMessage != result.ErrorMessage+"，已达到自动重试上限" || detail.Job.LastErrorMessage != detail.LastErrorMessage || len(detail.Attempts) != 1 || detail.Attempts[0].SafeErrorMessage != detail.LastErrorMessage {
+		t.Fatalf("failed message=%q err=%v", detail.LastErrorMessage, err)
+	}
+
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Updates(map[string]any{"status": models.JobStatusCancelled, "last_error_code": "transfer_state_persist_failed", "last_error_message": "网盘暂时不可用，云端整理将自动重试"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	cancelled, err := service.List(actor, TransferListFilter{Status: "cancelled", Page: 1, PageSize: 20})
-	if err != nil || cancelled.Total != 1 || cancelled.Stats.Processing != 0 || cancelled.Stats.Failed != 0 {
+	if err != nil || cancelled.Total != 1 || cancelled.Stats.Processing != 0 || cancelled.Stats.Failed != 0 || cancelled.List[0].LastErrorMessage != "Server 未能保存整理进度" {
 		t.Fatalf("cancelled page=%+v err=%v", cancelled, err)
 	}
 }

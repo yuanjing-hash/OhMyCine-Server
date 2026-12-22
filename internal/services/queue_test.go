@@ -377,9 +377,14 @@ func TestLeaseRecoveryCountsOnlyConsecutiveLeaseExpiries(t *testing.T) {
 			t.Fatalf("expiry %d detail=%+v want_status=%s", expiry, detail, want)
 		}
 		if expiry < 3 {
+			if detail.FinishedAt != nil || detail.NextAttemptAt == nil || detail.LastErrorMessage != "任务执行中断，将从上次保存的进度继续" {
+				t.Fatalf("expiry %d retry=%+v", expiry, detail)
+			}
 			if err := service.PromoteDueRetries(); err != nil {
 				t.Fatal(err)
 			}
+		} else if detail.FinishedAt == nil || !detail.FinishedAt.Equal(clock.now) || detail.NextAttemptAt != nil || detail.LastErrorMessage != "任务执行连续中断，已达到自动重试上限" {
+			t.Fatalf("terminal expiry=%+v", detail)
 		}
 	}
 }
@@ -419,7 +424,7 @@ func TestLeaseRecoveryReopensLegacyFalseTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detail.Status != models.JobStatusQueued || detail.NextAttemptAt != nil || detail.FinishedAt != nil {
+	if detail.Status != models.JobStatusQueued || detail.NextAttemptAt != nil || detail.FinishedAt != nil || detail.LastErrorMessage != "任务执行中断，已重新排队等待恢复" {
 		t.Fatalf("legacy detail=%+v", detail)
 	}
 	var recovered int64
@@ -485,6 +490,10 @@ func TestProviderControlIntentSurvivesClaimLeaseRecovery(t *testing.T) {
 	service, actor, clock := queueFixture(t)
 	job, err := service.Enqueue(EnqueueJobInput{OwnerID: actor.User.ID, JobType: "download", Provider: models.DownloaderTypeQBittorrent, DisplayName: "Restart-safe cancel", Payload: map[string]any{"download_task_id": "task-id"}})
 	if err != nil {
+		t.Fatal(err)
+	}
+	task := models.DownloadTask{ID: "task-id", JobID: job.ID, OwnerID: actor.User.ID, ProviderType: models.DownloaderTypeQBittorrent, ProviderTaskID: "qb-task", Phase: models.DownloadTaskStatusDownloading}
+	if err := service.db.Create(&task).Error; err != nil {
 		t.Fatal(err)
 	}
 	controlled, err := service.Control(actor, job.ID, "cancel", RequestContext{})

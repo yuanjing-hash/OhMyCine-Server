@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/credential"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/database"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
@@ -248,6 +252,18 @@ func newCloudTransferFixture(t *testing.T, mode, policy string, conflict bool) c
 	if err := queue.db.Create(&connection).Error; err != nil {
 		t.Fatal(err)
 	}
+	// ConnectionService verifies the account before returning a cached driver.
+	secrets, err := credential.Open(filepath.Join(t.TempDir(), "credential.key"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := secrets.Encrypt(connectionPurpose(connection.ID, connection.Provider), testPan115Cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&connection).Update("credential_ciphertext", ciphertext).Error; err != nil {
+		t.Fatal(err)
+	}
 	driver := newFakeMutationCloudDriver()
 	for _, item := range []cloudpkg.Item{
 		{ID: "0", Name: "root", IsDir: true},
@@ -287,7 +303,7 @@ func newCloudTransferFixture(t *testing.T, mode, policy string, conflict bool) c
 	}
 	manifest := downloadpkg.Manifest{Name: "Movie.2024", Complete: true, Files: []downloadpkg.File{{RelativePath: "Movie.2024.mkv", Size: minimumAutomaticTransferVideoBytes, ProviderItemID: "source-video", ProviderParentID: "source-root", SHA1: "VIDEO-SHA1"}}}
 	service := NewTransferService(queue.db, queue.audit, queue, zerolog.Nop())
-	service.connections = &ConnectionService{db: queue.db, drivers: map[uint]cloudpkg.Driver{connection.ID: driver}}
+	service.connections = &ConnectionService{db: queue.db, credentials: secrets, drivers: map[uint]cloudpkg.Driver{connection.ID: driver}}
 	if conflict {
 		driver.items["category-dir"] = cloudpkg.Item{ID: "category-dir", ParentID: "library-root", Name: "电影", IsDir: true}
 		driver.items["movie-dir"] = cloudpkg.Item{ID: "movie-dir", ParentID: "category-dir", Name: "Movie (2024)", IsDir: true}
@@ -357,8 +373,9 @@ func TestCloudTransferWorkerMovesAndCopiesWithinOneConnection(t *testing.T) {
 	}
 }
 
-func TestCurrentSameConnectionPan115RouteNeverRequiresMaterializationReader(t *testing.T) {
-	fixture := newCloudTransferFixture(t, models.MediaLibraryTransferMove, models.MediaLibraryConflictOverwrite, false)
+func newSameConnectionTransferFixture(t *testing.T, conflict bool) cloudTransferFixture {
+	t.Helper()
+	fixture := newCloudTransferFixture(t, models.MediaLibraryTransferMove, models.MediaLibraryConflictOverwrite, conflict)
 	sourceIdentity, _ := marshalDataSourceIdentity(models.DataSourceIdentity{Kind: models.DataSourceKindProvider, ProviderType: models.StorageTypePan115, ConnectionIdentity: strconv.FormatUint(uint64(fixture.connection), 10), StorageScope: strconv.FormatUint(uint64(*fixture.download.StagingStorageID), 10)})
 	targetIdentity, _ := marshalDataSourceIdentity(models.DataSourceIdentity{Kind: models.DataSourceKindProvider, ProviderType: models.StorageTypePan115, ConnectionIdentity: strconv.FormatUint(uint64(fixture.connection), 10), StorageScope: strconv.FormatUint(uint64(*fixture.download.TargetStorageID), 10)})
 	fixture.download.SourceDataSourceJSON, fixture.download.TargetDataSourceJSON = sourceIdentity, targetIdentity
@@ -366,12 +383,117 @@ func TestCurrentSameConnectionPan115RouteNeverRequiresMaterializationReader(t *t
 	if err := fixture.queue.db.Model(&models.DownloadTask{}).Where("id = ?", fixture.download.ID).Updates(map[string]any{"source_data_source_json": sourceIdentity, "target_data_source_json": targetIdentity, "transfer_route_kind": models.TransferRouteSameSourceProvider, "transfer_route_version": models.TransferRouteVersionCurrent}).Error; err != nil {
 		t.Fatal(err)
 	}
+	return fixture
+}
+
+func TestCurrentSameConnectionPan115RouteNeverRequiresMaterializationReader(t *testing.T) {
+	fixture := newSameConnectionTransferFixture(t, false)
 	result := fixture.run(t)
 	if result.ErrorCode != "" || result.Wait != nil || result.RetryAt != nil {
 		t.Fatalf("result=%+v", result)
 	}
 	if fixture.driver.moveCalls == 0 {
 		t.Fatal("same-connection route did not use provider-native move")
+	}
+}
+
+func TestCloudTransferStoppedWriterRecovery(t *testing.T) {
+	for _, scenario := range []string{"failed_exit", "cancelled_before_upgrade", "unresolved_move"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newSameConnectionTransferFixture(t, true)
+			var location struct{ File string }
+			if err := f.service.db.Raw("PRAGMA database_list").Scan(&location).Error; err != nil {
+				t.Fatal(err)
+			}
+			lock, err := database.AcquireExclusiveRuntime(location.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			db, err := lock.Bind(f.service.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.service.db = db
+			exec := func(query string) {
+				t.Helper()
+				if err := db.Exec(query).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`CREATE TRIGGER fail_exit BEFORE UPDATE OF state ON catalog_physical_writes WHEN NEW.state='quiescent' BEGIN SELECT RAISE(ABORT,'exit unavailable'); END`)
+			if scenario == "unresolved_move" {
+				f.driver.renameErrOnce = true
+			} else {
+				exec(`CREATE TRIGGER stop_directory BEFORE UPDATE OF cloud_state_json ON transfer_tasks WHEN NEW.phase='checking_directories' AND (SELECT count(*) FROM json_each(NEW.cloud_state_json,'$.directories'))=3 BEGIN SELECT RAISE(ABORT,'directory checkpoint unavailable'); END`)
+			}
+			if err := f.service.Enqueue(f.download, f.manifest); err != nil {
+				t.Fatal(err)
+			}
+			claim, err := f.queue.Claim([]string{"transfer"})
+			if err != nil || claim == nil {
+				t.Fatalf("claim=%v err=%v", claim, err)
+			}
+			worker := NewTransferWorker(f.service)
+			ctx := context.Background()
+			result := worker.Run(ctx, workerRuntime{queue: f.queue, job: *claim}, *claim)
+			if result.RetryAt == nil || (scenario != "unresolved_move" && result.ErrorCode != "transfer_state_persist_failed") {
+				t.Fatalf("result=%+v", result)
+			}
+			if scenario == "unresolved_move" {
+				// A legacy re-verification must not erase the original move receipt.
+				exec("UPDATE download_tasks SET scrape_status='completed_unrecognized'")
+				f.service.SetCompletedManifestVerifier(func(context.Context, *models.DownloadTask, downloadpkg.Manifest) (downloadpkg.Manifest, error) {
+					t.Fatal("re-verification started with an unresolved move")
+					return downloadpkg.Manifest{}, nil
+				})
+				retry := worker.Run(ctx, workerRuntime{queue: f.queue, job: *claim}, *claim)
+				var original models.TransferTask
+				if err := db.First(&original, "job_id=?", claim.Job.ID).Error; err != nil || retry.ErrorCode != "cloud_transfer_state_invalid" || original.CloudStateJSON == "" || original.PlanSummaryJSON == "" {
+					t.Fatalf("lost move evidence on re-verification: retry=%+v err=%v", retry, err)
+				}
+			}
+			if err := f.queue.Fail(claim.Job.ID, claim.LeaseToken, result.ErrorCode, result.ErrorMessage); err != nil {
+				t.Fatal(err)
+			}
+			exec("DROP TRIGGER fail_exit")
+			wantJob, wantProof := models.JobStatusFailed, "settled"
+			if scenario == "cancelled_before_upgrade" {
+				actor := Actor{User: models.User{ID: f.download.OwnerID}, Permissions: map[string]struct{}{authz.PermissionJobsControlOwn: {}, authz.PermissionJobsReadOwn: {}}}
+				if _, err := f.queue.Control(actor, claim.Job.ID, "cancel", RequestContext{}); err != nil {
+					t.Fatal(err)
+				}
+				wantJob = models.JobStatusCancelled
+				// The old worker had no directory-only marker and lost its exit ACK.
+				exec("DROP TRIGGER stop_directory")
+				exec("UPDATE transfer_tasks SET cloud_state_json=json_remove(cloud_state_json,'$.directory_only')")
+				worker = NewTransferWorker(f.service)
+				if _, err := worker.RecoverStoppedWork(ctx, 0); err != nil {
+					t.Fatal(err)
+				}
+				// Without the original permit, cancellation cannot release live I/O.
+				exec("UPDATE catalog_physical_writes SET runtime_id='previous-process' WHERE state='entered'")
+				if n, err := RecoverCatalogPhysicalRuntimeBatch(ctx, db); err != nil || n != 1 {
+					t.Fatalf("process recovery=%d err=%v", n, err)
+				}
+			} else if scenario == "unresolved_move" {
+				wantProof = "quiescent"
+			}
+			if _, err := worker.RecoverStoppedWork(ctx, 0); err != nil {
+				t.Fatal(err)
+			}
+			var proof models.CatalogPhysicalWrite
+			var job models.Job
+			if err := db.First(&proof, "job_id=?", claim.Job.ID).Error; err != nil || proof.State != wantProof {
+				t.Fatalf("proof=%s want=%s err=%v", proof.State, wantProof, err)
+			}
+			if err := db.First(&job, "id=?", claim.Job.ID).Error; err != nil || job.Status != wantJob || (f.driver.moveCalls != 0) != (scenario == "unresolved_move") {
+				t.Fatalf("job=%s moves=%d err=%v", job.Status, f.driver.moveCalls, err)
+			}
+			if busy, err := otherPendingCatalogPhysicalWrite(db, f.library.ID, CatalogPhysicalTransfer, "next"); err != nil || busy != (wantProof != "settled") {
+				t.Fatalf("blocked=%v err=%v", busy, err)
+			}
+		})
 	}
 }
 

@@ -13,10 +13,9 @@ func terminalLeaseFreeCatalogJob(job models.Job) bool {
 	return containsString(historyTerminalStatuses(), job.Status) && job.FinishedAt != nil && job.LeaseTokenHash == "" && job.LeaseExpiresAt == nil && job.InterruptStatus == ""
 }
 
-// finalizeTerminalNoIOCatalogJobTx performs lifecycle closure using positive
-// no-I/O evidence only. An admitted ledger row is immutable proof that the
-// owner was registered but never entered an external call. Legacy transfers
-// have no such row, so their stricter preflight facts must all agree.
+// Close only terminal owners with evidence that no file mutation began.
+// Admitted owners never entered I/O. A joined cloud directory plan requires
+// separate evidence. Legacy owners without a ledger must pass preflight checks.
 func finalizeTerminalNoIOCatalogJobTx(tx *gorm.DB, jobID string) error {
 	if err := requireCatalogTransaction(tx); err != nil {
 		return err
@@ -42,6 +41,9 @@ func finalizeTerminalNoIOCatalogJobTx(tx *gorm.DB, jobID string) error {
 		}
 	}
 	if transferTaskID != "" {
+		if err := settleStoppedCloudTransferTx(tx, job, transferTaskID); err != nil {
+			return err
+		}
 		// No ledger means the legacy worker never reached its persisted plan or
 		// provider checkpoint. An admitted ledger is even stronger: this exact
 		// owner was registered but never entered an external call.

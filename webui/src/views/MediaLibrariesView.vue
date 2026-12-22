@@ -145,7 +145,7 @@ const structureCategoryButtons = computed(() => {
 const structureReviewLabel = computed(() => !structureReview.value ? '本次处理统计尚未确认' : structureReview.value.pending_total ? '本次仍有待处理项目' : structureReview.value.handled_total ? '本次待处理已清空 · 可查看已处理记录' : '本次没有待处理项目')
 const structureRecognitionInProgress = computed(() => {
   const diagnostics = structureDiagnostics.value
-  if (!diagnostics) return false
+  if (!diagnostics || !['issues', 'healthy'].includes(diagnostics.status)) return false
   return runs.value.some(run => run.generation === diagnostics.generation && ['recognition_queued', 'recognition_running', 'recognition_failed', 'recognition_enqueue_failed'].includes(run.phase))
 })
 const structureIssuePages = computed(() => Math.max(1, Math.ceil(structureIssueTotal.value / structureIssuePageSize.value)))
@@ -166,7 +166,11 @@ function scanError(run: MediaLibraryScanRun) { if(!run.error_code)return '—';c
 function recognitionErrorLabel(code: string) { return ({ recognition_input_invalid: '无法从文件名推断标题，请手动整理', tmdb_invalid_request: '无法从文件名推断标题，请手动整理', tmdb_no_match: 'TMDB 没有自动匹配结果', tmdb_low_confidence: '自动匹配置信度不足', tmdb_candidate_conflict: '存在多个相似候选', tmdb_credential_unavailable: 'TMDB 未配置' } as Record<string,string>)[code] ?? code }
 function structureIssueLabel(code: string) { return ({ media_unrecognized: '自动识别失败或无匹配', missing_season_episode: '缺少季号或集号', invalid_path: '路径不符合安全规则', template_unavailable: '当前命名模板无法应用', recognition_suspect_conflict: '多个不同作品疑似被识别成同一作品', catalog_duplicate_conflict: '同一来源事实在目录中重复', duplicate_target: '多个真实文件会得到同一目标', sidecar_target_conflict: '伴随文件目标冲突', naming_mismatch: '命名不规范', location_mismatch: '目录位置不规范', path_mismatch: '旧诊断：目录或文件名不规范', cloud_transfer_root_misplaced: '历史 115 入库文件位于网盘根目录' } as Record<string,string>)[code] ?? '其他目录问题' }
 function structureIssueAction(issue: MediaLibraryStructureIssue) { if (issue.repairable) return '可生成安全整理预览'; return ({ media_unrecognized: '进入媒体清单手动识别', missing_season_episode: '无需处理，保持原文件', invalid_path: '在来源侧修正文件名后重新检查', template_unavailable: '调整分类与命名规则后重新检查', recognition_suspect_conflict: '先核对并修正作品识别；不要删除来源文件', catalog_duplicate_conflict: '先执行一次完整扫描；若仍存在再检查数据源重复事实', duplicate_target: '确认确为同一作品的多个版本后，再决定保留哪一份', sidecar_target_conflict: '请在来源侧改名或清理冲突的字幕、NFO、图片' } as Record<string,string>)[issue.code] ?? '检查来源文件后重新诊断' }
-function structureStatusLabel(status: MediaLibraryStructureDiagnostics['status']) { return ({ pending: '等待首次诊断', queued: '已进入后台队列', running: '后台诊断中', healthy: '目录结构健康', issues: '发现目录结构问题', repairing: '修复任务执行中', failed: '目录结构诊断系统失败' } as Record<string,string>)[status] ?? '状态待确认' }
+const structureResultUnavailable = computed(() => structureDiagnostics.value?.error_code === 'media_library_structure_unavailable')
+function structureStatusLabel(status: MediaLibraryStructureDiagnostics['status']) {
+  if (status === 'failed' && structureResultUnavailable.value) return '上次诊断未生成有效结果'
+  return ({ pending: '等待首次诊断', queued: '已进入后台队列', running: '后台诊断中', healthy: '目录结构健康', issues: '发现目录结构问题', repairing: '修复任务执行中', failed: '目录结构诊断系统失败' } as Record<string,string>)[status] ?? '状态待确认'
+}
 function structureIssueStateLabel(issue: MediaLibraryStructureIssueSummary) { return ({ manual_identity_resolved: '已人工识别 · 尚未整理文件', pending_repair: '待自动整理', unrecognized: '等待人工识别', needs_attention: '等待用户决定' } as Record<string,string>)[issue.state] ?? issue.state }
 function structureSelectionLabel(action: MediaLibraryStructureSelection['action']) { return ({ repair: '整理此项', keep_recommended: '保留推荐来源', keep_member: '保留指定来源', keep_all_versions: '保留全部文件（自动区分重名）', skip: '本次跳过' } as Record<MediaLibraryStructureSelection['action'], string>)[action] }
 
@@ -372,9 +376,9 @@ async function chooseCandidate(item: MediaRecognitionSummary, candidate: TMDBCan
   await run(async () => {
     await api(`/api/v1/media-libraries/${selectedID.value}/recognitions/${encodeURIComponent(item.token)}/override`, { method: 'PUT', body: JSON.stringify({ tmdb_id: candidate.id, media_type: candidate.media_type }) })
     closeManualRecognition()
-    notice.value = '作品身份已经 Server 复验并保存；正在生成只读目录整理预览。'
+    notice.value = '作品身份已验证并保存，正在读取目录诊断结果。'
     await loadCatalog()
-    await openStructureDiagnostics()
+    await viewStructureDiagnostics()
   })
 }
 
@@ -550,10 +554,6 @@ async function clearAutoListenDefault() {
     notice.value = '已取消自动监听默认入库库。'
     await load({ preferred: id })
   })
-}
-
-async function openStructureDiagnostics() {
-  await showStructureDiagnostics(true)
 }
 
 async function viewStructureDiagnostics() {
@@ -792,7 +792,8 @@ async function previewStructureSelections(currentTypeOnly = false) {
   } catch (reason) {
     if (!request.isCurrent() || !ownsStructure(session, libraryID)) return
     structureSelectionPreview.value = null
-    structureSelectionError.value = `生成冻结预览失败：${message(reason)}。没有移动任何文件，请重试；若提示结果已变化，请先刷新诊断。`
+    structureSelectionError.value = `生成冻结预览失败：${message(reason)}。没有移动任何文件。`
+    if (reason instanceof APIError && reason.status === 409) await pollStructureDiagnostics(libraryID)
   } finally {
     if (request.isCurrent() && ownsStructure(session, libraryID)) structureSelectionLoading.value = false
     request.finish()
@@ -901,12 +902,14 @@ async function pollStructureDiagnostics(libraryID: number) {
       selectedStructureReview.value = null
     }
     structureStatusError.value = ''; structureFailures = 0
-    if (diagnostics.status === 'queued' || diagnostics.status === 'running') {
+    if (diagnostics.status === 'pending') {
+      scheduleStructurePoll(libraryID, 5000)
+    } else if (diagnostics.status === 'queued' || diagnostics.status === 'running') {
       structureSubmitUncertain.value = false
       scheduleStructurePoll(libraryID)
     } else {
       if (structureSubmitUncertain.value) structureStatusError.value = '已读取现有诊断，但无法确认刚才的检测是否受理；没有重复提交。可核对结果后手动重新检查。'
-      await loadStructureIssues(libraryID)
+      if (diagnostics.status === 'healthy' || diagnostics.status === 'issues') await loadStructureIssues(libraryID)
     }
   } catch (reason) {
     if (!request.isCurrent() || !ownsStructure(session, libraryID)) return
@@ -1067,14 +1070,14 @@ function clearEditDraft() {
       <main v-else-if="selected" class="min-w-0">
         <section class="panel">
           <LibraryReadiness :library="selected" />
-          <div class="flex flex-wrap items-start justify-between gap-4"><div><div class="flex flex-wrap items-center gap-2"><h2 class="m-0">{{ selected.name }}</h2><span :class="presentLibraryStatus(selected.status).className">{{ presentLibraryStatus(selected.status).label }}</span></div><p class="text-subtle mb-0 mt-2 text-sm">{{ selected.storage_name }} · {{ selectedSourceDisplay }}（相对根 {{ selected.relative_root }}） · Profile {{ selected.profile_name }} r{{ selected.profile_revision }}</p></div><div class="flex flex-wrap gap-2"><button v-if="auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-secondary" :disabled="saving || structureLoading" @click="openStructureDiagnostics">检查目录结构</button><button v-if="selected.status === 'initialization_failed' && auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-primary" :disabled="saving" @click="retryNow">立即重试</button><button v-if="selected.enabled && selected.status !== 'initializing' && auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-secondary" :disabled="saving" @click="scanNow('incremental')">{{ selectedStorage?.type === 'quark' ? '立即同步' : '立即增量' }}</button><button v-if="selected.enabled && selected.status !== 'initializing' && auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-secondary" :disabled="saving" @click="scanNow('full')">完整核对</button><button v-if="auth.can(Permissions.MediaLibrariesDelete)" type="button" class="btn-danger" :disabled="saving" @click="removeLibrary">删除配置</button></div></div>
+          <div class="flex flex-wrap items-start justify-between gap-4"><div><div class="flex flex-wrap items-center gap-2"><h2 class="m-0">{{ selected.name }}</h2><span :class="presentLibraryStatus(selected.status).className">{{ presentLibraryStatus(selected.status).label }}</span></div><p class="text-subtle mb-0 mt-2 text-sm">{{ selected.storage_name }} · {{ selectedSourceDisplay }}（相对根 {{ selected.relative_root }}） · Profile {{ selected.profile_name }} r{{ selected.profile_revision }}</p></div><div class="flex flex-wrap gap-2"><button v-if="auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-secondary" :disabled="saving || structureLoading" @click="viewStructureDiagnostics">查看目录诊断</button><button v-if="selected.status === 'initialization_failed' && auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-primary" :disabled="saving" @click="retryNow">立即重试</button><button v-if="selected.enabled && selected.status !== 'initializing' && auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-secondary" :disabled="saving" @click="scanNow('incremental')">{{ selectedStorage?.type === 'quark' ? '立即同步' : '立即增量' }}</button><button v-if="selected.enabled && selected.status !== 'initializing' && auth.can(Permissions.MediaLibrariesScan)" type="button" class="btn-secondary" :disabled="saving" @click="scanNow('full')">完整核对</button><button v-if="auth.can(Permissions.MediaLibrariesDelete)" type="button" class="btn-danger" :disabled="saving" @click="removeLibrary">删除配置</button></div></div>
           <p v-if="selected.status === 'initialization_failed'" class="semantic-error mt-4 p-3 text-sm">初始化失败：{{ selected.status_error_code || 'media_library_scan_failed' }}。失败库不会启动监听；下次自动重试：{{ dateTime(selected.next_retry_at) }}。</p>
-          <div v-if="selected.readiness_status === 'busy'" class="semantic-warning mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><span>先前任务已退出，系统正在自动核验文件结果，无需手动确认。核验完成后，排队中的诊断会自动继续。</span><RouterLink class="btn-secondary" :to="{ name: 'tasks' }">在任务中心查看</RouterLink></div>
+          <div v-if="selected.readiness_status === 'busy'" class="semantic-warning mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><span>媒体库正在处理文件，或系统正在自动核验文件结果，无需手动确认。目录诊断可同时读取已发布的目录，文件整理需等待当前操作结束。</span><RouterLink class="btn-secondary" :to="{ name: 'tasks' }">在任务中心查看</RouterLink></div>
           <p v-if="selected.reclassification_due" class="semantic-warning mt-4 p-3 text-sm">所选 Profile 已更新。下一次扫描会重新应用分类，但不会移动、重命名或写回来源文件。<RouterLink class="semantic-link ml-1" to="/system/media-rules">打开规则管理</RouterLink></p>
           <div v-if="selected.structure_status === 'queued' || selected.structure_status === 'running'" class="semantic-inset mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><span>目录结构诊断正在后台{{ selected.structure_status === 'queued' ? '排队' : '计算' }}；媒体目录已经可用，诊断不会移动任何文件。</span><button class="btn-secondary" type="button" @click="viewStructureDiagnostics">查看诊断进度</button></div>
           <div v-else-if="selected.structure_status === 'issues' || selected.structure_status === 'healthy'" class="mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm" :class="selectedStructureReview && selectedStructureReview.pending_total > 0 ? 'semantic-warning' : 'semantic-inset'" aria-label="本次诊断处理摘要"><span v-if="selectedStructureReview">{{ selectedStructureReview.pending_total > 0 ? `本次还有 ${selectedStructureReview.pending_total} 项待处理。` : '本次没有待处理项目。' }} 本次已处理 {{ selectedStructureReview.handled_total }} 项，可查看或撤销选择；诊断与跳过不会移动文件。</span><span v-else>{{ selectedStructureReviewError ? `处理统计读取失败：${selectedStructureReviewError}` : '正在读取本次处理统计，尚不能判断是否有待处理项目。' }}</span><button v-if="selectedStructureReviewError" class="btn-secondary" type="button" :disabled="selectedStructureReviewLoading" @click="loadSelectedStructureReview(selected.id)">重试读取统计</button><button class="btn-secondary" type="button" @click="viewStructureDiagnostics">查看诊断与处理入口</button></div>
           <div v-else-if="selected.structure_status === 'repairing'" class="semantic-inset mt-4 p-3 text-sm">正在按当前 Profile 修复电影 / 电视剧目录，完成后会自动重新扫描并更新页面。</div>
-          <div v-else-if="selected.structure_status === 'failed'" class="semantic-error mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><span>目录结构诊断发生系统错误，但没有移动任何文件。可重新诊断。</span><button class="btn-secondary" type="button" @click="openStructureDiagnostics">重新诊断</button></div>
+          <div v-else-if="selected.structure_status === 'failed'" class="semantic-error mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><span>目录结构诊断发生系统错误，但没有移动任何文件。可重新诊断。</span><button class="btn-secondary" type="button" @click="showStructureDiagnostics(true)">重新诊断</button></div>
         </section>
 
         <section v-if="selectedStorage?.type === 'pan115'" class="semantic-inset mt-4 p-4">
@@ -1172,9 +1175,10 @@ function clearEditDraft() {
               <div v-if="structureRepairFailures.length" class="mt-3 max-h-40 overflow-auto"><div v-for="item in structureRepairFailures" :key="item.ordinal" class="semantic-inset mb-2 p-2"><strong>{{ item.status === 'blocked' ? '等待依赖项' : item.error_message }}</strong><div class="mt-1 break-all font-mono text-xs">{{ item.source_path }}<template v-if="item.target_path"> → {{ item.target_path }}</template></div><small class="text-subtle">{{ item.error_code }} · 已尝试 {{ item.attempt_count }} 次</small></div></div>
               <div v-if="structureRepairFailureTotal > 100" class="mt-2 flex items-center justify-end gap-2 text-xs"><button class="btn-secondary" type="button" :disabled="structureRepairFailuresLoading || structureRepairFailurePage <= 1" @click="loadStructureRepairFailurePage(structureRepairFailurePage - 1)">上一页失败项</button><span>第 {{ structureRepairFailurePage }} / {{ Math.ceil(structureRepairFailureTotal / 100) }} 页</span><button class="btn-secondary" type="button" :disabled="structureRepairFailuresLoading || structureRepairFailurePage * 100 >= structureRepairFailureTotal" @click="loadStructureRepairFailurePage(structureRepairFailurePage + 1)">下一页失败项</button></div>
             </section>
-            <div class="semantic-inset mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><div><strong>{{ structureRecognitionInProgress ? '目录结构初步检查完成 · 等待识别结果' : (['issues', 'healthy'].includes(structureDiagnostics.status) ? structureReviewLabel : structureStatusLabel(structureDiagnostics.status)) }}</strong><span v-if="structureDiagnostics.status === 'queued' || structureDiagnostics.status === 'running'" class="text-subtle ml-2">{{ structureDiagnostics.processed_items }} / {{ structureDiagnostics.total_items }} 已检查</span><span v-if="structureDiagnostics.scan_run_id" class="text-subtle ml-2">扫描 #{{ structureDiagnostics.scan_run_id }} · Generation {{ structureDiagnostics.generation }}</span></div><button v-if="structureDiagnostics.status === 'healthy' || structureDiagnostics.status === 'issues'" type="button" class="btn-secondary" :disabled="saving || structureLoading" @click="openStructureDiagnostics">重新检查</button></div>
+            <div class="semantic-inset mt-4 flex flex-wrap items-center justify-between gap-3 p-3 text-sm"><div><strong>{{ structureRecognitionInProgress ? '目录结构初步检查完成 · 等待识别结果' : (['issues', 'healthy'].includes(structureDiagnostics.status) ? structureReviewLabel : structureStatusLabel(structureDiagnostics.status)) }}</strong><span v-if="structureDiagnostics.status === 'queued' || structureDiagnostics.status === 'running'" class="text-subtle ml-2">{{ structureDiagnostics.processed_items }} / {{ structureDiagnostics.total_items }} 已检查</span><span v-if="structureDiagnostics.scan_run_id" class="text-subtle ml-2">扫描 #{{ structureDiagnostics.scan_run_id }} · Generation {{ structureDiagnostics.generation }}</span></div><button v-if="['healthy', 'issues', 'failed'].includes(structureDiagnostics.status)" type="button" class="btn-secondary" :disabled="saving || structureLoading" @click="showStructureDiagnostics(true)">重新检查</button></div>
 
-            <p v-if="structureRecognitionInProgress" class="semantic-inset mt-3 p-3 text-sm">后台元数据识别尚未完成；等待中的媒体不会计入“需要处理”，识别完成后会执行本次来源版本的收敛检查。</p>
+            <p v-if="structureDiagnostics.status === 'pending'" class="semantic-inset mt-3 p-3 text-sm">首次完整扫描和识别完成后，系统会自动诊断目录结构。</p>
+            <p v-else-if="structureRecognitionInProgress" class="semantic-inset mt-3 p-3 text-sm">后台元数据识别尚未完成；等待中的媒体不会计入“需要处理”，识别完成后会执行本次来源版本的收敛检查。</p>
 
             <div class="mt-4 grid gap-3 sm:grid-cols-3">
               <div class="semantic-inset p-3"><span class="text-subtle text-xs">待整理</span><strong class="mt-1 block">{{ structureReview?.pending_repairable_count ?? '—' }}</strong><small class="text-subtle">当前尚未处理的确定项</small></div>
@@ -1199,7 +1203,8 @@ function clearEditDraft() {
             </div>
             <StructurePreviewItems v-if="structureSelectionPreview && selectedID" :key="structureSelectionPreview.confirmation_token" :library-id="selectedID" :preview="structureSelectionPreview" @ready="structurePreviewReady = $event" />
             <p v-if="structureAttentionCount" class="semantic-warning mt-4 p-3 text-sm">冲突项不会自动执行。选择“保留推荐/指定来源”时，落选文件只会进入可恢复回收站或受管回收目录：115 使用网盘回收站并沿用该连接的定时清空配置，本地文件保留在媒体库内的受管回收目录；不支持可恢复回收的来源会被 Server 拒绝，绝不会永久删除。</p>
-            <p v-if="structureDiagnostics.status === 'failed'" class="semantic-error mt-4 p-3 text-sm">目录结构诊断发生系统错误。媒体目录仍然可用，并且没有移动任何文件。</p>
+            <p v-if="structureResultUnavailable" class="semantic-warning mt-4 p-3 text-sm">上次任务已经结束，没有可用的诊断结果。点击“重新检查”可读取当前目录。</p>
+            <p v-else-if="structureDiagnostics.status === 'failed'" class="semantic-error mt-4 p-3 text-sm">目录结构诊断发生系统错误。媒体目录仍然可用，并且没有移动任何文件。</p>
 
             <div v-if="structureDiagnostics.status === 'healthy' || structureDiagnostics.status === 'issues'" class="mt-4">
               <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs"><div><strong>本次检测处理工作区</strong><span class="text-subtle ml-2">当前列表 {{ structureIssueTotal }} 项 · 本次已处理 {{ structureSelectedCount ?? '—' }} 项</span></div><label class="flex items-center gap-2">筛选<select class="input py-1" :value="structureIssueFilter" @change="setStructureIssueFilter(($event.target as HTMLSelectElement).value)"><option value="all">全部</option><option value="naming_mismatch">命名不规范</option><option value="location_mismatch">目录位置不规范</option><option value="path_mismatch">旧诊断：路径不规范</option><option value="cloud_transfer_root_misplaced">网盘根目录错位</option><option value="media_unrecognized">未识别</option><option value="recognition_suspect_conflict">识别冲突</option><option value="catalog_duplicate_conflict">目录事实重复</option><option value="duplicate_target">视频目标冲突</option><option value="sidecar_target_conflict">伴随文件冲突</option><option value="invalid_path">非法路径</option><option value="template_unavailable">模板问题</option></select></label></div>

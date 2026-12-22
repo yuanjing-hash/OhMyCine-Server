@@ -320,6 +320,7 @@ function measuredValue(value: number | null | undefined): number | null {
 
 export function transferPhaseDescription(item: TransferSummary): string {
   if (item.phase !== 'risk_backoff') return transferPhaseLabels[item.phase] ?? '正在处理'
+  if (['failed', 'cancelled', 'completed', 'paused'].includes(item.job_status)) return '115 接口曾触发风控'
   if (!item.retry_at) return '115 接口触发风控，等待安全重试'
   const seconds = Math.max(0, Math.ceil((new Date(item.retry_at).getTime() - Date.now()) / 1000))
   return `115 风控退避，预计 ${seconds} 秒后重试`

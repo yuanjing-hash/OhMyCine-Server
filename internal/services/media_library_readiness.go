@@ -272,6 +272,13 @@ func libraryJobBlocked(db *gorm.DB, job models.Job, caches ...map[uint]MediaLibr
 	if r.ReadinessStatus == "credentials_required" {
 		return true, nil
 	}
+	if r.ReadinessStatus == "busy" && job.JobType == JobTypeMediaLibraryStructureDiagnosis {
+		// Diagnosis reads the published catalog and checks its version again
+		// before publishing issues. Only the registered job may do this while
+		// a file operation is pending. Repair still needs write admission.
+		accepted, err := acceptedLibraryJob(db, uint(id), job)
+		return !accepted, err
+	}
 	if r.ReadinessStatus == "busy" && job.JobType == "download" {
 		independent, err := downloadIndependentOfLibraryArtifacts(db, job, uint(id))
 		if err != nil || independent {
