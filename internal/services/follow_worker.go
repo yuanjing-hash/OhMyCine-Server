@@ -441,6 +441,11 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 			w.record(candidateCtx, "follow.subtitle_unconfirmed", "selection", "confirmed", "已按字幕偏好筛选；部分视频没有已确认的对应字幕，按当前优先策略继续下载", map[string]any{"unconfirmed_count": prepared.UnconfirmedSubtitles})
 		}
 		claimed, recovering, err := w.reserveEpisodes(run, subscription.ID, candidate, episodes)
+		if errors.Is(err, errFollowImportCancelled) {
+			filterSummary["cancelled_import"]++
+			w.record(candidateCtx, "follow.reservation", "reserve", "skipped", "已取消过这份资源的入库，继续查找其他资源", map[string]any{"reason": "cancelled_import", "episode_count": len(episodes)})
+			continue
+		}
 		if err != nil || !claimed {
 			reason, outcome, message := "active_claim", "skipped", "所选季集已有任务占用，未重复提交该资源"
 			if err != nil {
@@ -1007,6 +1012,17 @@ func (w *FollowSearchWorker) reserveEpisodes(run models.FollowRun, subscriptionI
 		if !followRunExecutable(record, run.LifecycleRevision) {
 			return appError(CodeConflict, "订阅已暂停", nil)
 		}
+		// Reusing a completed download would reattach its cancelled import.
+		// Check the original selection even after a later run replaced its claim.
+		var cancelled int64
+		if err := transferWithDownload(tx).
+			Where("download.follow_subscription_id=? AND download.follow_resource_fingerprint=? AND download.phase=? AND jobs.status=?", subscriptionID, candidate.Fingerprint, models.DownloadTaskStatusCompleted, models.JobStatusCancelled).
+			Count(&cancelled).Error; err != nil {
+			return err
+		}
+		if cancelled != 0 {
+			return errFollowImportCancelled
+		}
 		existing := make(map[int]models.FollowEpisodeClaim, len(episodes))
 		for _, episode := range episodes {
 			var claim models.FollowEpisodeClaim
@@ -1046,7 +1062,7 @@ func (w *FollowSearchWorker) releaseEpisodes(subscriptionID, runID, fingerprint 
 	_ = w.follows.db.Model(&models.FollowEpisodeClaim{}).Where("subscription_id = ? AND run_id = ? AND resource_fingerprint = ? AND download_task_id IS NULL", subscriptionID, runID, fingerprint).Updates(map[string]any{"state": "failed", "updated_at": w.follows.now()}).Error
 }
 func (w *FollowSearchWorker) attachDownload(subscriptionID, runID, fingerprint, downloadID string) error {
-	return w.follows.db.Model(&models.FollowEpisodeClaim{}).Where("subscription_id = ? AND run_id = ? AND resource_fingerprint = ?", subscriptionID, runID, fingerprint).Updates(map[string]any{"state": "downloading", "download_task_id": downloadID, "updated_at": w.follows.now()}).Error
+	return w.follows.db.Model(&models.FollowEpisodeClaim{}).Where("subscription_id = ? AND run_id = ? AND resource_fingerprint = ? AND state='queued' AND download_task_id IS NULL", subscriptionID, runID, fingerprint).Updates(map[string]any{"state": "downloading", "download_task_id": downloadID, "updated_at": w.follows.now()}).Error
 }
 func (w *FollowSearchWorker) upsertImported(subscriptionID string, season, episode int) error {
 	now := w.follows.now()
@@ -1054,6 +1070,9 @@ func (w *FollowSearchWorker) upsertImported(subscriptionID string, season, episo
 }
 
 func (w *FollowSearchWorker) excludeClaimedDownloads(ctx context.Context, subscriptionID string, missing map[[2]int]struct{}) (map[[2]int]struct{}, error) {
+	if err := releaseCancelledTransferClaims(w.follows.db.WithContext(ctx), subscriptionID, "", w.follows.now()); err != nil {
+		return nil, err
+	}
 	var claims []models.FollowEpisodeClaim
 	if err := w.follows.db.Where(`subscription_id = ? AND (download_task_id IS NOT NULL OR state = ? OR EXISTS (
 		SELECT 1 FROM download_tasks pending

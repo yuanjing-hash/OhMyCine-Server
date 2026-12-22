@@ -432,6 +432,8 @@ type DownloadTaskSummary struct {
 	TransferTaskID    string                `json:"transfer_task_id"`
 	TransferJobID     string                `json:"transfer_job_id"`
 	TransferJobStatus string                `json:"transfer_job_status"`
+	CanRetryImport    bool                  `json:"can_retry_import,omitempty"`
+	RetryImportHint   string                `json:"retry_import_hint,omitempty"`
 	SeedingTaskID     string                `json:"seeding_task_id"`
 	SeedingJobID      string                `json:"seeding_job_id"`
 	SeedingJobStatus  string                `json:"seeding_job_status"`
@@ -1161,8 +1163,8 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 	if !actor.Can(authz.PermissionDownloadsReadAll) {
 		query = query.Where("download_tasks.owner_id = ?", actor.User.ID)
 	}
-	historySQL := `(download_tasks.phase = ? OR download_scope_job.status = ? OR (download_scope_job.status = ? AND (transfer_scope.id IS NULL OR (transfer_scope_job.status = ? AND (seeding_scope.id IS NULL OR seeding_scope_job.status = ?)))))`
-	historyArgs := []any{models.DownloadTaskStatusCancelled, models.JobStatusCancelled, models.JobStatusCompleted, models.JobStatusCompleted, models.JobStatusCompleted}
+	historySQL := `(download_tasks.phase = ? OR download_scope_job.status = ? OR (download_scope_job.status = ? AND (transfer_scope.id IS NULL OR (transfer_scope_job.status IN ? AND (seeding_scope.id IS NULL OR seeding_scope_job.status = ?)))))`
+	historyArgs := []any{models.DownloadTaskStatusCancelled, models.JobStatusCancelled, models.JobStatusCompleted, []string{models.JobStatusCompleted, models.JobStatusCancelled}, models.JobStatusCompleted}
 	switch scope {
 	case DownloadListScopeHistory:
 		query = query.Where(historySQL, historyArgs...)
@@ -1184,14 +1186,7 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 	jobs := map[string]string{}
 	resources := map[string]jobResourceAccess{}
 	waitReasons := map[string]*JobWaitReasonDTO{}
-	type transferSummary struct {
-		ID             string
-		DownloadTaskID string
-		JobID          string
-		Phase          string
-		JobStatus      string
-	}
-	transfers := map[string]transferSummary{}
+	transfers := map[string]transferProjectionRow{}
 	type seedingSummary struct {
 		ID             string
 		DownloadTaskID string
@@ -1228,12 +1223,11 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 		for _, record := range records {
 			taskIDs = append(taskIDs, record.ID)
 		}
-		var rows []transferSummary
-		if err := s.db.Table("transfer_tasks AS transfer").
-			Select("transfer.id, transfer.download_task_id, transfer.job_id, transfer.phase, jobs.status AS job_status").
-			Joins("LEFT JOIN jobs ON jobs.id = transfer.job_id").
+		var rows []transferProjectionRow
+		if err := transferWithDownload(s.db).
+			Select(transferRetryColumns+", transfer.job_id, transfer.phase, transfer.owner_id").
 			Where("transfer.download_task_id IN ?", taskIDs).
-			Find(&rows).Error; err != nil {
+			Scan(&rows).Error; err != nil {
 			return nil, 0, err
 		}
 		for _, transfer := range rows {
@@ -1271,6 +1265,10 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 			item.TransferTaskID = transfer.ID
 			item.TransferJobID = transfer.JobID
 			item.TransferJobStatus = transfer.JobStatus
+			if item.JobStatus == models.JobStatusCompleted {
+				s.queue.projectImportRetry(actor, &transfer, resources[record.JobID])
+				item.CanRetryImport, item.RetryImportHint = transfer.CanRetryImport, transfer.RetryImportHint
+			}
 		}
 		if seed, ok := seeding[record.ID]; ok {
 			item.SeedingTaskID = seed.ID
@@ -1297,7 +1295,7 @@ func downloadLifecycleScope(item DownloadTaskSummary) string {
 	if item.TransferTaskID == "" {
 		return DownloadListScopeHistory
 	}
-	if item.TransferJobStatus != models.JobStatusCompleted {
+	if item.TransferJobStatus != models.JobStatusCompleted && item.TransferJobStatus != models.JobStatusCancelled {
 		return DownloadListScopeActive
 	}
 	if item.SeedingTaskID != "" && item.SeedingJobStatus != models.JobStatusCompleted {

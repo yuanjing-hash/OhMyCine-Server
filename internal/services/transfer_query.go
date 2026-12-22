@@ -41,6 +41,8 @@ type TransferFilterOptions struct {
 
 type TransferSummary struct {
 	RemoteTargetCheck      *nodeprotocol.StorageTargetCheck `gorm:"-" json:"remote_target_check,omitempty"`
+	CanRetryImport         bool                             `gorm:"-" json:"can_retry_import,omitempty"`
+	RetryImportHint        string                           `gorm:"-" json:"retry_import_hint,omitempty"`
 	UploadRetryAllowed     bool                             `json:"upload_retry_allowed,omitempty"`
 	UploadRetryVersion     uint64                           `json:"upload_retry_version,omitempty"`
 	ID                     string                           `json:"id"`
@@ -118,6 +120,10 @@ type TransferDetail struct {
 
 type transferProjectionRow struct {
 	TransferSummary
+	RetryManifestJSON      string `gorm:"column:retry_manifest_json"`
+	RetrySeason            *int   `gorm:"column:retry_season"`
+	RetrySettled           bool   `gorm:"column:retry_settled"`
+	DownloadPhase          string `gorm:"column:download_phase"`
 	UploadProgressJSON     string `gorm:"column:upload_progress_json"`
 	PlanSummaryJSON        string `gorm:"column:plan_summary_json"`
 	MovieDirectoryTemplate string `gorm:"column:movie_directory_template"`
@@ -147,14 +153,13 @@ func transferUploadUnsettledTx(db *gorm.DB, transferID string) (bool, error) {
 	return count == 1, err
 }
 
-const transferProjectionColumns = `
+const transferProjectionColumns = transferRetryColumns + `,
 	COALESCE((SELECT a.version FROM job_action_requests a WHERE a.job_id=jobs.id AND a.action_type='upload_retry' AND a.response='' AND jobs.status='waiting_user_action' ORDER BY a.version DESC LIMIT 1),0) AS upload_retry_version,
-	transfer.id, transfer.owner_id, transfer.download_task_id, transfer.job_id,
+	transfer.owner_id, transfer.job_id,
 	download.display_name, download.downloader_name, download.provider_type,
-	download.scrape_status, download.scrape_title, download.scrape_media_type,
-	download.scrape_category, download.scrape_tmdb_id, download.scrape_year,
+	download.scrape_status, download.scrape_category, download.scrape_tmdb_id,
 	download.scrape_confidence, download.identity_source, download.identity_status,
-	download.identity_locked, download.identity_revision, download.profile_id, download.profile_revision,
+	download.identity_revision, download.profile_id, download.profile_revision,
 	transfer.library_id, transfer.library_name, transfer.execution_location, transfer.node_id, transfer.node_name,
 	COALESCE((SELECT remote.phase FROM remote_operations AS remote WHERE remote.task_id = download.id AND remote.node_id = transfer.node_id ORDER BY remote.updated_at DESC, remote.id DESC LIMIT 1), '') AS remote_phase,
 	COALESCE((SELECT remote.status FROM remote_operations AS remote WHERE remote.task_id = download.id AND remote.node_id = transfer.node_id ORDER BY remote.updated_at DESC, remote.id DESC LIMIT 1), '') AS remote_status,
@@ -162,7 +167,7 @@ const transferProjectionColumns = `
 	COALESCE((SELECT remote.error_code FROM remote_operations AS remote WHERE remote.task_id = download.id AND remote.node_id = transfer.node_id ORDER BY remote.updated_at DESC, remote.id DESC LIMIT 1), '') AS remote_error_code,
 	` + transferRecoveryPendingSQL + ` AS recovery_pending, transfer.upload_progress_json,
 	download.transfer_route_kind AS route_kind, download.transfer_mode,
-	download.conflict_policy, transfer.phase, jobs.status AS job_status, jobs.next_attempt_at AS retry_at,
+	download.conflict_policy, transfer.phase, jobs.next_attempt_at AS retry_at,
 	transfer.processed_files, transfer.total_files,
 	transfer.last_error_code AS transfer_error_code,
 	transfer.cleanup_status, transfer.cleanup_removed, transfer.cleanup_error_code,
@@ -177,10 +182,7 @@ func (s *TransferService) transferReadScope(actor Actor) (*gorm.DB, error) {
 	if !actor.Can(authz.PermissionTransfersReadAll) && !actor.Can(authz.PermissionTransfersReadOwn) {
 		return nil, appError(CodePermissionDenied, "无权查看媒体整理任务", nil)
 	}
-	query := s.db.Table("transfer_tasks AS transfer").
-		Where("transfer.history_cleared_at IS NULL").
-		Joins("JOIN download_tasks AS download ON download.id = transfer.download_task_id").
-		Joins("JOIN jobs ON jobs.id = transfer.job_id")
+	query := transferWithDownload(s.db).Where("transfer.history_cleared_at IS NULL")
 	if !actor.Can(authz.PermissionTransfersReadAll) {
 		query = query.Where("transfer.owner_id = ?", actor.User.ID)
 	}
@@ -236,6 +238,8 @@ func (s *TransferService) List(actor Actor, filter TransferListFilter) (Transfer
 		s.projectUploadRetryAction(actor, &row)
 		if !resources[row.JobID].visible(actor) {
 			row.TransferSummary = safeTransferSummary(row.TransferSummary)
+		} else {
+			s.queue.projectImportRetry(actor, &row, resources[row.JobID])
 		}
 		list = append(list, row.TransferSummary)
 	}
@@ -276,6 +280,8 @@ func (s *TransferService) Get(actor Actor, id string) (TransferDetail, error) {
 		for i := range attempts {
 			attempts[i].SafeErrorMessage = ""
 		}
+	} else {
+		s.queue.projectImportRetry(actor, &row, resources[row.JobID])
 	}
 	return TransferDetail{
 		TransferSummary:        row.TransferSummary,

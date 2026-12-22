@@ -461,6 +461,9 @@ func syncMediaLibraryUnifiedSchedule(tx *gorm.DB, ownerID uint, library models.M
 func (s *UnifiedScheduleService) syncLegacyDefinitions() error {
 	now := s.now()
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		if err := releaseCancelledTransferClaims(tx, "", "", now); err != nil {
+			return err
+		}
 		var follows []models.FollowSubscription
 		if err := tx.Find(&follows).Error; err != nil {
 			return err

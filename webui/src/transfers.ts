@@ -58,6 +58,8 @@ export interface TransferSummary {
   remote_sampled_at?: string | null
   remote_error_code?: string
   remote_target_check?: TransferTargetCheck | null
+  can_retry_import?: boolean
+  retry_import_hint?: string
   upload_retry_allowed?: boolean
   upload_retry_version?: number
   recovery_pending?: boolean
@@ -334,7 +336,7 @@ export const confirmTransferDeletion = (id: string, token: string, signal?: Abor
 export const retargetCompletedImport = (downloadTaskID: string, mediaLibraryID: number) => api(`/api/v1/downloads/${encodeURIComponent(downloadTaskID)}/import-target`, { method: 'PUT', body: JSON.stringify({ media_library_id: mediaLibraryID }) })
 
 export function canRetargetTransfer(item: TransferSummary): boolean {
-  return item.job_status === 'failed' && item.phase === 'failed' && item.processed_files === 0 && item.cleanup_removed === 0 && item.cleanup_status === 'pending'
+  return !item.retry_import_hint && item.job_status === 'failed' && item.phase === 'failed' && item.processed_files === 0 && item.cleanup_removed === 0 && item.cleanup_status === 'pending'
 }
 
 export function canDeleteTransferRecord(item: TransferSummary): boolean {

@@ -438,6 +438,7 @@ export interface DownloadTaskSummary {
   identity_status: 'verified' | 'provisional' | 'local_provisional' | ''; identity_locked: boolean; identity_revision: number
   target_library_id: number | null; target_library_name: string; route_kind: string; transfer_mode: string; conflict_policy: string; transfer_phase: string
   transfer_task_id: string; transfer_job_id: string; transfer_job_status: string
+  can_retry_import?: boolean; retry_import_hint?: string
   seeding_task_id: string; seeding_job_id: string; seeding_job_status: string; seeding_phase: string
   lifecycle_scope: 'active' | 'history'
   execution_location: 'server' | 'node'; node_id?: string; node_name?: string

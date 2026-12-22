@@ -715,11 +715,17 @@ func (s *QueueService) Control(actor Actor, id, action string, request RequestCo
 				releaseLease(updates)
 			}
 		case "retry":
-			if from != models.JobStatusFailed {
+			if from != models.JobStatusFailed && !(from == models.JobStatusCancelled && job.JobType == "transfer") {
 				return appError(CodeQueueStateConflict, "仅失败任务可以重试", nil)
 			}
 			if err := authorizeJobContinuationTx(tx, actor, job); err != nil {
 				return err
+			}
+			if job.JobType == "transfer" {
+				if err := prepareTransferRetryTx(tx, job, now); err != nil {
+					return err
+				}
+				updates["cancellation_asked"] = false
 			}
 			if s.retryReplacement != nil {
 				replacement, err := s.retryReplacement(tx, job, now)
