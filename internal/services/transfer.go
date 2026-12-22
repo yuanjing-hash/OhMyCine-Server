@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -250,7 +251,8 @@ func ensureDownloadPipelineActive(db *gorm.DB, downloadTaskID string) error {
 }
 
 type TransferWorker struct {
-	service *TransferService
+	service           *TransferService
+	pendingCloudExits sync.Map // owner ID -> original permit after all synchronous calls have returned
 }
 
 func NewTransferWorker(service *TransferService) *TransferWorker {
@@ -335,15 +337,25 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		// provider checkpoint produced from an older, unfiltered manifest. Clear
 		// those caches before re-verification so a failed retry cannot continue to
 		// display or resume advertisement files that are no longer trustworthy.
-		if persistErr := w.service.db.Model(&task).Updates(map[string]any{
+		reset := w.service.db.Model(&task)
+		if task.RouteKind == models.TransferRouteSameSourceProvider {
+			// A live or unreconciled cloud operation owns its original plan.
+			// Re-verifying metadata cannot turn it back into a fresh transfer.
+			reset = reset.Where("NOT EXISTS (SELECT 1 FROM catalog_physical_writes WHERE owner_kind=? AND owner_id=? AND state IN ('entered','quiescent'))", CatalogPhysicalTransfer, task.ID)
+		}
+		cleared := reset.Updates(map[string]any{
 			"phase":             models.TransferTaskStatusPlanning,
 			"processed_files":   0,
 			"total_files":       0,
 			"plan_summary_json": "",
 			"cloud_state_json":  "",
 			"updated_at":        time.Now().UTC(),
-		}).Error; persistErr != nil {
+		})
+		if cleared.Error != nil {
 			return w.fail(task, "transfer_state_persist_failed", "旧入库计划清理失败")
+		}
+		if cleared.RowsAffected == 0 {
+			return WorkerResult{ErrorCode: "cloud_transfer_state_invalid", ErrorMessage: "原网盘操作尚未核对完成，已保留原入库计划"}
 		}
 		task.Phase = models.TransferTaskStatusPlanning
 		task.ProcessedFiles = 0

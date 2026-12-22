@@ -190,7 +190,7 @@ describe('media library form boundary', () => {
     expect(source).toContain('item.source_directory')
     expect(source).toContain('manualRecognitionForm.title.trim()')
     expect(source).toContain("Number(year) < 1888 || Number(year) > 2200")
-    expect(source).toContain('await openStructureDiagnostics()')
+    expect(source).toContain('await viewStructureDiagnostics()')
     expect(source).toContain("recognition_input_invalid: '无法从文件名推断标题，请手动整理'")
     expect(source).not.toContain('item.provider_id')
     expect(source).not.toContain('item.relative_path')

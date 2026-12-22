@@ -39,25 +39,50 @@ func transferUploadRecoveryPendingTx(db *gorm.DB, transferID string) (bool, erro
 	return count == 1, err
 }
 
-// RecoverStoppedWork repairs a completed queue ACK with an unfinished original
-// upload. Domain and Job snapshots are rechecked in the same CAS transaction.
+// RecoverStoppedWork acknowledges joined Server calls, closes stopped
+// directory plans and handles original Node uploads in separate paths.
 func (w *TransferWorker) RecoverStoppedWork(ctx context.Context, after uint64) (uint64, error) {
 	if w.service == nil || w.service.queue == nil {
 		return 0, nil
 	}
+	var exitErr error
+	w.pendingCloudExits.Range(func(_, value any) bool {
+		exitErr = w.retryCloudTransferExit(ctx, value.(CatalogPhysicalWritePermit))
+		return exitErr == nil
+	})
+	if exitErr != nil {
+		return after, exitErr
+	}
 	type candidate struct {
-		RowID uint64
-		ID    string
+		RowID             uint64
+		ID                string
+		JobID             string
+		ExecutionLocation string
 	}
 	var candidates []candidate
-	err := w.service.db.WithContext(ctx).Table("transfer_tasks AS transfer").Select("transfer.rowid AS row_id,transfer.id").
+	err := w.service.db.WithContext(ctx).Table("transfer_tasks AS transfer").Select("transfer.rowid AS row_id,transfer.id,transfer.job_id,transfer.execution_location").
 		Joins("JOIN download_tasks AS download ON download.id=transfer.download_task_id").
 		Joins("JOIN jobs ON jobs.id=transfer.job_id").
-		Where("transfer.rowid>? AND ("+transferUploadRecoverySQL+" OR (transfer.execution_location='node' AND jobs.lease_token_hash='' AND jobs.lease_expires_at IS NULL AND jobs.interrupt_status='' AND jobs.status IN ('completed','cancelled','paused','failed') AND EXISTS(SELECT 1 FROM catalog_physical_writes p WHERE p.owner_kind='transfer' AND p.owner_id=transfer.id AND p.job_id=jobs.id AND p.state='entered')))", after).Order("transfer.rowid").Limit(20).Scan(&candidates).Error
+		Where(`transfer.rowid>? AND (`+transferUploadRecoverySQL+` OR (
+			jobs.lease_token_hash='' AND jobs.lease_expires_at IS NULL AND jobs.interrupt_status=''
+			AND EXISTS(SELECT 1 FROM catalog_physical_writes p WHERE p.owner_kind='transfer' AND p.owner_id=transfer.id AND p.job_id=jobs.id AND (
+				(transfer.execution_location='node' AND jobs.status IN ('completed','cancelled','paused','failed') AND p.state='entered')
+				OR (transfer.execution_location='server' AND transfer.route_kind='same_source_provider' AND jobs.status IN ('cancelled','failed') AND p.state='quiescent')
+			))))`, after).Order("transfer.rowid").Limit(20).Scan(&candidates).Error
 	if err != nil || len(candidates) == 0 {
 		return 0, err
 	}
 	for _, candidate := range candidates {
+		if candidate.ExecutionLocation == models.NodeLocationServer {
+			err := w.service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				return finalizeTerminalNoIOCatalogJobTx(tx, candidate.JobID)
+			})
+			if err != nil {
+				return after, err
+			}
+			after = candidate.RowID
+			continue
+		}
 		// A stopped original owner may still have an asynchronous Node writer.
 		// Joining it never resumes the Job or starts intake, including after restart.
 		var stopped models.TransferTask

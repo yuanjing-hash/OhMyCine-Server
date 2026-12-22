@@ -734,13 +734,24 @@ func diagnosticsFromPlan(library models.MediaLibrary, plan StructurePlan, status
 }
 
 func (s *MediaLibraryStructureService) diagnosticsForLibrary(ctx context.Context, library models.MediaLibrary) (MediaLibraryStructureDiagnostics, error) {
-	var diagnosis models.MediaLibraryStructureDiagnosis
-	err := s.db.WithContext(ctx).First(&diagnosis, "library_id = ?", library.ID).Error
+	// A superseded worker can finish without publishing its stale plan. Read
+	// both states together so a concurrent completion cannot look abandoned.
+	var diagnosis struct {
+		models.MediaLibraryStructureDiagnosis
+		JobActive bool
+	}
+	err := s.db.WithContext(ctx).Table("media_library_structure_diagnoses AS d").
+		Select("d.*, EXISTS(SELECT 1 FROM jobs j WHERE j.id=d.job_id AND j.status IN ?) AS job_active", activeJobStatuses()).
+		Where("d.library_id = ?", library.ID).Take(&diagnosis).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return MediaLibraryStructureDiagnostics{LibraryID: library.ID, Generation: library.BaselineGeneration, Status: library.StructureStatus, IssueCount: library.StructureIssueCount, ErrorCode: library.StructureErrorCode, CheckedAt: library.StructureCheckedAt, Issues: []StructureIssue{}, Revision: structureDiagnosticRevision(library)}, nil
 	}
 	if err != nil {
 		return MediaLibraryStructureDiagnostics{}, err
+	}
+	if !diagnosis.JobActive && (diagnosis.Status == models.MediaLibraryStructureQueued || diagnosis.Status == models.MediaLibraryStructureRunning) {
+		diagnosis.Status = models.MediaLibraryStructureFailed
+		diagnosis.LastErrorCode = CodeMediaLibraryStructureUnavailable
 	}
 	issues := make([]StructureIssue, 0)
 	if json.Unmarshal([]byte(diagnosis.IssuesJSON), &issues) != nil || len(issues) > maxStructureIssueSamples {

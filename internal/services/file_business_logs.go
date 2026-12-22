@@ -176,6 +176,8 @@ func (w *TransferWorker) recordTransferEnd(ctx context.Context, task models.Tran
 		outcome, message = "cancelled", "本次整理已停止，未执行的文件操作不再继续；已完成操作保留"
 	case result.Wait != nil:
 		outcome, message = "waiting", "本次整理等待用户处理同名冲突，未将等待状态记为已完成入库"
+	case result.RetryAt != nil && retryWaitConsumesFailureBudget(result.ErrorCode):
+		outcome, message = "failed", "本次整理未完成："+transferFailureReason(result.ErrorCode, result.ErrorMessage)
 	case result.RetryAt != nil:
 		outcome, message = "retry", "本次整理尚有阶段待恢复："+firstNonEmpty(result.ErrorMessage, "请查看具体文件与阶段记录")+"；将按原任务继续核对，不重复已确认的文件操作"
 	case result.ErrorCode != "":

@@ -106,6 +106,7 @@ type CatalogPhysicalWriteInput struct {
 // reconstruct a permit from a domain terminal status or from age alone.
 type CatalogPhysicalWritePermit struct {
 	evidence models.CatalogPhysicalWrite
+	resuming bool
 }
 
 // EnterCatalogPhysicalWriteTx records pre-physical intent transactionally with
@@ -233,6 +234,7 @@ func EnterCatalogPhysicalWriteTx(tx *gorm.DB, input CatalogPhysicalWriteInput) (
 		return permit, err
 	}
 	permit.evidence = row
+	permit.resuming = existing.State == "quiescent"
 	return permit, nil
 }
 

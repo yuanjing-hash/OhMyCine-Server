@@ -457,8 +457,13 @@ func (s *Scheduler) dispatch(ctx context.Context) {
 				}
 			}
 			if result.RetryAt != nil {
-				if err := s.queue.RetryLater(job.Job.ID, job.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt); err != nil {
+				status, err := s.queue.scheduleRetry(job.Job.ID, job.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt)
+				if err != nil {
 					serverlog.OperationTaskQueue.Event(s.log.Error()).Str("job_id", job.Job.ID).Str("job_type", job.Job.JobType).Str("error_code", "queue_retry_persist_failed").Msg(serverlog.OperationTaskQueue.Message("重试状态保存失败"))
+				} else if status == models.JobStatusFailed {
+					serverlog.OperationTaskQueue.Event(s.log.Error()).Str("job_id", job.Job.ID).Str("job_type", job.Job.JobType).Str("error_code", result.ErrorCode).Msg(serverlog.OperationTaskQueue.Message("任务已达到自动重试上限"))
+				} else if status != models.JobStatusRetryWait {
+					return
 				} else if result.ErrorCode != "" {
 					serverlog.OperationTaskQueue.Event(s.log.Warn()).Str("job_id", job.Job.ID).Str("job_type", job.Job.JobType).Str("error_code", result.ErrorCode).Time("retry_at", *result.RetryAt).Msg(serverlog.OperationTaskQueue.Message("任务已安排重试"))
 				} else {

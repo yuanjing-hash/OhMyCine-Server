@@ -16,6 +16,10 @@ func catalogPhysicalDigest(values ...string) string {
 	return catalogTokenHash(string(raw))
 }
 
+func catalogTransferIdentityDigest(row models.TransferTask) string {
+	return catalogPhysicalDigest(row.DownloadTaskID, row.SourceDataSourceJSON, row.TargetDataSourceJSON, row.RouteKind, strconv.Itoa(row.RouteVersion))
+}
+
 // Concrete adapters bind an existing durable domain owner and its actual queue
 // payload. No caller-supplied "is claimed" or "is complete" boolean is trusted.
 func catalogPhysicalOwnerTx(tx *gorm.DB, input CatalogPhysicalWriteInput, completed, registering bool) (catalogPhysicalOwner, error) {
@@ -36,7 +40,7 @@ func catalogPhysicalOwnerTx(tx *gorm.DB, input CatalogPhysicalWriteInput, comple
 		}
 		libraryID, actorID, owner.jobID = row.LibraryID, row.OwnerID, row.JobID
 		jobType, payloadField = "transfer", "transfer_task_id"
-		owner.digest = catalogPhysicalDigest(row.DownloadTaskID, row.SourceDataSourceJSON, row.TargetDataSourceJSON, row.RouteKind, strconv.Itoa(row.RouteVersion))
+		owner.digest = catalogTransferIdentityDigest(row)
 		finished = row.Phase == models.TransferTaskStatusCompleted && row.FinishedAt != nil
 	case CatalogPhysicalReorganization:
 		var row models.MediaReorganizationTask
