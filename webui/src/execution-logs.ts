@@ -48,8 +48,8 @@ export const isFollowCoverageWaiting = (summary?: { status: string; error_code?:
 export function followWaitingLabel(summary?: { status: string; error_code?: string }) {
   if (isFollowCoverageWaiting(summary)) return followCoverageWaitingLabel
   if (!summary || !['failed', 'submitted'].includes(summary.status)) return ''
-  if (summary.error_code === 'follow_candidate_budget') return summary.status === 'submitted' ? '已提交下载，其余候选延后核验' : '本轮核验结束，等待继续检查'
-  if (summary.error_code === 'follow_content_unavailable') return summary.status === 'submitted' ? '已提交下载，其余实际文件待核实' : '等待实际文件核验'
+  if (summary.error_code === 'follow_candidate_budget') return summary.status === 'submitted' ? '已提交下载，还有候选未查完' : '本轮未提交下载'
+  if (summary.error_code === 'follow_content_unavailable') return summary.status === 'submitted' ? '已提交下载，其余实际文件待核实' : '本轮未提交下载，文件信息待核实'
   return ''
 }
 export const executionTriggerLabel = (value: string) => ({ scheduled: '计划触发', manual: '手动触发', created: '新建订阅触发', event: '事件触发', retry: '重试触发' } as Record<string, string>)[value] ?? '其他触发方式'
@@ -97,7 +97,11 @@ const reasons: Record<string, string> = {
   include_keyword: '缺少要求的关键词', exclude_keyword: '命中排除关键词', resolution: '分辨率不符合', video_codec: '视频编码不符合',
   quality: '片源质量不符合', release_group: '发布组不符合', excluded_release_group: '命中排除发布组', seeders: '做种数不符合',
   size: '文件大小不符合或未知', age: '发布时间不符合或未知', submit_failed: '提交下载失败', search_failed: '站点搜索失败',
-  content_preparation_failed: '实际文件或执行路线未能核实', share_selection_failed: '分享文件选择未完成',
+  content_preparation_failed: '未能核实资源文件', share_selection_failed: '未能选出所需文件的分享',
+  content_magnet_unavailable: '磁力链接未返回文件清单', content_source_unverified: '无法核实资源来源或所需文件',
+  content_share_expired: '分享已失效', content_timeout: '读取文件清单超时',
+  candidate_checks_interrupted: '开始检查后未查完（已计入延后）', candidate_time_limit: '达到核验时限的轮次', candidate_count_limit: '达到核验数量上限的轮次',
+  active_claims: '缺集已有任务处理', cancelled_import: '已跳过之前取消入库的资源', offline_history_skipped: '已跳过曾离线下载超时的资源',
   subtitle_unconfirmed: '对应字幕未确认、按偏好继续下载的视频数', subtitle_required: '没有已确认的所需字幕', candidate_budget: '达到核验上限的轮次',
   seeders_zero: '零做种记录未满足当前路线策略', seeders_unknown: '做种数未知、未满足当前路线策略',
   seeders_zero_offline: '零做种记录获离线尝试能力允许', seeders_unknown_offline: '做种数未知、获离线尝试能力允许',

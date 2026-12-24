@@ -215,7 +215,10 @@ func TestFollowTransferFirstUsesVerifiedShareThenOnlyRemainingTorrentLeaf(t *tes
 				if err := json.Unmarshal([]byte(run.FilterSummaryJSON), &reasons); err != nil {
 					t.Fatal(err)
 				}
-				if run.Status != models.FollowRunSubmitted || run.ErrorCode != "follow_candidate_budget" || reasons["candidate_checks_started"] != 2 || reasons["candidate_checks_deferred"] != 1 || reasons["submit_failed"] != 0 || reasons["content_preparation_failed"] != 0 {
+				if run.Status != models.FollowRunSubmitted || run.ErrorCode != "follow_candidate_budget" ||
+					reasons["candidate_checks_started"] != 2 || reasons["candidate_checks_deferred"] != 1 || reasons["candidate_checks_interrupted"] != 1 ||
+					reasons["candidate_time_limit"] != 1 || reasons["candidate_count_limit"] != 0 ||
+					reasons["submit_failed"] != 0 || reasons["content_preparation_failed"] != 0 {
 					t.Fatalf("spent read window invalidated prepared share or invented a submit failure: run=%+v reasons=%v", run, reasons)
 				}
 			}

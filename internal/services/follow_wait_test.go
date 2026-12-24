@@ -19,7 +19,7 @@ func TestFollowModernContentRetrySurvivesPersistenceAndAuthorizedReads(t *testin
 	deadline := f.follows.now().Add(5 * time.Minute)
 	driver.readErr = cloud.WithRetryNotBefore(cloud.Error(cloud.CodeRateLimited, true, errors.New("Cookie=private; https://secret.example/path")), deadline, cloud.RetryReasonProviderCooldown)
 	run := f.run(t)
-	if run.ErrorCode != "follow_submit_failed" || run.RetryNotBefore == nil || !run.RetryNotBefore.Equal(deadline) {
+	if run.ErrorCode != "follow_content_unavailable" || run.Selected != 0 || run.RetryNotBefore == nil || !run.RetryNotBefore.Equal(deadline) {
 		t.Fatalf("modern content deadline lost: %+v", run)
 	}
 	reads := len(driver.reads)
@@ -55,6 +55,9 @@ func TestFollowModernContentRetrySurvivesPersistenceAndAuthorizedReads(t *testin
 		t.Fatalf("list=%+v err=%v", page, err)
 	}
 	item := page.List[0]
+	if item.LastRun == nil || item.LastRun.ID != run.ID || item.LastRun.FilterSummary["candidate_checks_started"] == 0 {
+		t.Fatalf("missing current check outcome: %+v", item.LastRun)
+	}
 	if !item.Wait.NotBefore.Equal(deadline) || !item.Wait.RecordedAt.Equal(*run.FinishedAt) || item.NextRunAt == nil || !item.NextRunAt.Equal(run.FinishedAt.Add(time.Hour)) {
 		t.Fatalf("wait changed schedule or observation: %+v", item)
 	}
@@ -72,7 +75,7 @@ func TestFollowModernContentRetrySurvivesPersistenceAndAuthorizedReads(t *testin
 			t.Fatal(err)
 		}
 		current, err := s.Get(f.actor, item.ID)
-		if err != nil || current.Wait != nil {
+		if err != nil || current.Wait != nil || current.LastRun != nil {
 			t.Fatalf("stale current wait: %+v err=%v", current, err)
 		}
 	}

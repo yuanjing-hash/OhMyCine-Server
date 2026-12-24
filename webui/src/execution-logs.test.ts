@@ -43,7 +43,7 @@ describe('readable scoped execution logs', () => {
     expect(wrapper.text()).not.toContain('等待媒体库扫描')
     expect(filterReasonRows({ coverage_library_unknown: 3, coverage_seasons_unavailable: 1 })).toEqual([{ code: 'coverage_library_unknown', label: '在库覆盖依据待核实的集数', count: 3 }, { code: 'coverage_seasons_unavailable', label: '剧集清单暂不可用的季数', count: 1 }])
   })
-  it.each([['follow_coverage_unknown', '等待剧集状态确认'], ['follow_candidate_budget', '本轮核验结束，等待继续检查'], ['follow_content_unavailable', '等待实际文件核验'], ['follow_submit_failed', '本轮执行失败']])('renders waits without hiding execution failures (%s)', async (code, label) => {
+  it.each([['follow_coverage_unknown', '等待剧集状态确认'], ['follow_candidate_budget', '本轮未提交下载'], ['follow_content_unavailable', '本轮未提交下载，文件信息待核实'], ['follow_submit_failed', '本轮执行失败']])('renders waits without hiding execution failures (%s)', async (code, label) => {
     const ctx = await context()
     apiMock.mockResolvedValue(result({ summary: { title: '等待中的订阅', status: 'failed', error_code: code, error_message: '当前运行说明', filter_summary: { coverage_unknown: 9 } } }))
     const wrapper = mount(ExecutionLogsPanel, { props: { scope: { kind: 'follow', followId: 'f-1', runId: 'r-1' } }, global: { plugins: ctx.plugins } }); wrappers.push(wrapper)
@@ -52,6 +52,27 @@ describe('readable scoped execution logs', () => {
     expect(outcome.text()).toBe(label)
     expect(outcome.classes().includes('semantic-danger-text')).toBe(code === 'follow_submit_failed')
     expect(wrapper.text()).toContain('状态未确认、暂不下载的集数 9')
+  })
+
+  it('explains a zero-submission follow without counting interrupted checks twice or guessing from a partial log', async () => {
+    const ctx = await context()
+    const counts = { candidate_checks_started: 24, candidate_checks_deferred: 35, content_preparation_failed: 19, no_missing_coverage: 1 }
+    const summary = { title: '测试订阅', status: 'failed', error_code: 'follow_candidate_budget', candidates: 55, accepted_submissions: 0, filter_summary: counts }
+    const event = { ...record('expired'), fields: { event_code: 'follow.content_preparation_failed', error_code: 'pan115_share_expired' } }
+    apiMock.mockResolvedValueOnce(result({ summary, partial: true, list: [event] }))
+    const panel = mount(ExecutionLogsPanel, { props: { scope: { kind: 'follow', followId: 'f', runId: 'r' }, coverageRecheckAt: '2026-12-23T15:30:39Z' }, global: { plugins: ctx.plugins } })
+    wrappers.push(panel)
+    await flushPromises()
+    expect(panel.get('.execution-summary__outcome').text()).toBe('本轮未提交下载，等待下次追更')
+    expect(panel.get('time').attributes('datetime')).toBe('2026-12-23T15:30:39Z')
+    expect(panel.text()).toContain('20 个已有检查结果，35 个尚未查完')
+    expect(panel.get('[aria-label="未提交原因"]').text()).toContain('19 个资源未能核实文件内容')
+    apiMock.mockResolvedValueOnce(result({ summary: { ...summary, filter_summary: { ...counts, candidate_time_limit: 1, content_magnet_unavailable: 9, content_source_unverified: 9, content_share_expired: 1 } } }))
+    await findButton(panel, '刷新本轮过程').trigger('click')
+    await flushPromises()
+    expect(panel.text()).toContain('本轮检查时间已用完')
+    expect(panel.get('[aria-label="未提交原因"]').findAll('li')).toHaveLength(4)
+    expect(panel.text()).toContain('分享已失效')
   })
 
   it('serializes only scoped filters and gives unknown enums a safe Chinese fallback', () => {
@@ -170,7 +191,7 @@ describe('existing domain log entry points', () => {
     const follow = { id: 'f-wait', owner_id: 7, title: '等待中的订阅', tmdb_id: 1, media_type: 'tv', status: 'active', revision: 1, snapshot: { seasons: [1], site_ids: [2], schedule: { minutes: 60 } }, progress_target: 15, progress_present: 15, progress_missing: 0, last_error_code: 'follow_coverage_unknown', last_error_message: '当前没有明确缺集', next_run_at: '2026-10-22T15:00:00Z' }
     const run = { id: 'r-wait', job_id: 'job-wait', status: 'failed', trigger: 'scheduled', subscription_revision: 1, searched_names_count: 0, candidates: 0, selected: 0, filter_summary: { coverage_unknown: 9 }, created_at: '2026-10-22T14:00:00Z', error_code: 'follow_coverage_unknown', error_message: '等待信息完善' }
     apiMock.mockImplementation((path: string) => {
-      if (path.startsWith('/api/v1/follows?')) return Promise.resolve({ list: [follow], total: 1 })
+      if (path.startsWith('/api/v1/follows?')) return Promise.resolve({ list: [{ ...follow, last_run_id: run.id, last_run: run }], total: 1 })
       if (path.endsWith('/runs')) return Promise.resolve({ list: [run] })
       if (path.includes('/execution-logs')) return Promise.resolve(result({ summary: { title: follow.title, status: run.status, error_code: run.error_code, error_message: run.error_message, filter_summary: run.filter_summary } }))
       throw new Error('unexpected route')
