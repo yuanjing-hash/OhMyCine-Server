@@ -25,7 +25,7 @@ func followRunWait(run models.FollowRun, now time.Time) *FollowWait {
 
 // Only rows already filtered for actor resource access may enter this method.
 // One local batch read avoids a provider probe or N+1 reads for list rendering.
-func (s *FollowService) projectCurrentWaits(rows []models.FollowSubscription, summaries []FollowSummary) error {
+func (s *FollowService) projectCurrentRuns(actor Actor, rows []models.FollowSubscription, summaries []FollowSummary) error {
 	ids := []string{}
 	for _, row := range rows {
 		if row.LastRunID != nil {
@@ -46,14 +46,17 @@ func (s *FollowService) projectCurrentWaits(rows []models.FollowSubscription, su
 	now := s.now()
 	for index, row := range rows {
 		item := &summaries[index]
-		if row.LastRunID == nil || item.LastErrorMessage == "" || row.Status != models.FollowStatusActive {
+		if row.LastRunID == nil || row.Status != models.FollowStatusActive || (row.LastErrorMessage != "" && item.LastErrorMessage == "") {
 			continue
 		}
 		run, ok := byID[*row.LastRunID]
-		if !ok || run.SubscriptionID != row.ID || run.OwnerID != row.OwnerID || run.SubscriptionRevision != row.Revision || run.LifecycleRevision != row.LifecycleRevision || run.ErrorCode != row.LastErrorCode || run.HistoryClearedAt != nil {
+		if !ok || run.SubscriptionID != row.ID || run.SubscriptionRevision != row.Revision || run.LifecycleRevision != row.LifecycleRevision || run.ErrorCode != row.LastErrorCode || run.HistoryClearedAt != nil || run.FinishedAt == nil {
 			continue
 		}
-		item.Wait = followRunWait(run, now)
+		if summary, visible := followRunSummaryForActor(actor, row.OwnerID, run, now); visible {
+			item.LastRun = &summary
+			item.Wait = summary.Wait
+		}
 	}
 	return nil
 }

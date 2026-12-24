@@ -4,8 +4,9 @@ import { APIError } from '@/api/client'
 import { Permissions } from '@/auth/generated-permissions'
 import { createLatestRequest } from '@/latest-request'
 import { useAuthStore } from '@/stores/auth'
+import FollowRunOutcome from '@/components/FollowRunOutcome.vue'
 import {
-  deduplicateLogEntries, executionLogError, executionScopeKey, executionStatusLabel, executionTriggerLabel, filterReasonRows, followWaitingLabel,
+  deduplicateLogEntries, executionLogError, executionScopeKey, executionStatusLabel, executionTriggerLabel, filterReasonRows,
   getExecutionLogs, logFactRows, logLevelLabel, logOperationLabel, logOutcomeLabel, logStageLabel,
   type ExecutionLogEntry, type ExecutionLogPage, type ExecutionLogScope, type ExecutionSummary,
 } from '@/execution-logs'
@@ -22,8 +23,8 @@ let alive = true, timer: number | undefined
 // Once the server answers, an omitted summary is deliberate (for example a
 // historical snapshot). A live parent projection must not fill that omission.
 const summary = computed(() => !auth.user || denied.value ? undefined : result.value ? result.value.summary : attempt.value || snapshot.value || pageIndex.value > 0 ? undefined : props.fallbackSummary)
-const filterRows = computed(() => filterReasonRows(summary.value?.filter_summary))
-const waitingLabel = computed(() => props.scope.kind === 'follow' ? followWaitingLabel(summary.value) : '')
+const isFollow = computed(() => props.scope.kind === 'follow' || summary.value?.accepted_submissions !== undefined)
+const filterRows = computed(() => isFollow.value ? [] : filterReasonRows(summary.value?.filter_summary))
 const duration = computed(() => {
   if (!summary.value?.started_at || !summary.value?.finished_at) return ''
   const seconds = (new Date(summary.value.finished_at).getTime() - new Date(summary.value.started_at).getTime()) / 1000
@@ -87,11 +88,12 @@ onBeforeUnmount(() => { alive = false; request.cancel(); window.clearInterval(ti
   <section class="execution-logs" aria-label="本轮执行过程">
     <section v-if="summary" class="semantic-inset execution-summary" aria-label="本轮结果">
       <h3>本轮结果</h3>
-      <p class="execution-summary__outcome" :class="!waitingLabel && (summary.status === 'failed' || summary.error_code) ? 'semantic-danger-text' : ''">{{ waitingLabel || ( summary.error_code === 'follow_submit_partial' ? '部分下载已提交，其余提交失败' : executionStatusLabel(summary.status)) }}</p>
       <p v-if="summary.title" class="text-muted">{{ summary.title }}</p>
-      <p v-if="summary.error_message" :class="waitingLabel ? 'text-muted' : 'semantic-danger-text'">{{ summary.error_message }}</p>
-      <p v-if="waitingLabel && coverageRecheckAt" class="text-muted text-sm" role="status">订阅将按计划复查，下次检查 {{ formatTime(coverageRecheckAt) }}。</p>
-      <p v-if="summary.status === 'no_match'" class="text-muted text-sm">可能是未找到资源、筛选未通过或站点查询失败，请查看下方过程中的具体原因。</p>
+      <FollowRunOutcome v-if="isFollow" class="mt-2" :summary="summary" :events="entries" :next-check="coverageRecheckAt" />
+      <template v-else>
+        <p class="execution-summary__outcome" :class="{ 'semantic-danger-text': summary.status === 'failed' || summary.error_code }">{{ executionStatusLabel(summary.status) }}</p>
+        <p v-if="summary.error_message" class="semantic-danger-text">{{ summary.error_message }}</p>
+      </template>
       <dl class="execution-counts">
         <template v-if="hasCount(summary.searched_names_count)"><dt>查询名称数</dt><dd>{{ summary.searched_names_count }}</dd></template>
         <template v-if="hasCount(summary.candidates)"><dt>筛选后候选</dt><dd>{{ summary.candidates }}</dd></template>
@@ -101,7 +103,7 @@ onBeforeUnmount(() => { alive = false; request.cancel(); window.clearInterval(ti
         <template v-if="summary.finished_at"><dt>结束时间</dt><dd>{{ formatTime(summary.finished_at) }}</dd></template>
         <template v-if="duration"><dt>本轮耗时</dt><dd>{{ duration }}</dd></template>
       </dl>
-      <p v-if="hasCount(summary.candidates) || hasCount(summary.accepted_submissions)" class="text-subtle text-xs">候选数量已通过筛选；已接受提交可能包含复用的任务，不等于新建下载或已入库数量。</p>
+      <p v-if="summary.accepted_submissions" class="text-subtle text-xs">已接受提交可能包含复用的任务，不等于新建下载或已入库数量。</p>
       <ul v-if="filterRows.length" class="execution-reasons" aria-label="筛选与跳过原因"><li v-for="row in filterRows" :key="row.code">{{ row.label }} <strong>{{ row.count }}</strong></li></ul>
     </section>
     <div class="execution-heading"><h3>执行日志</h3><div class="execution-actions"><button v-if="active || paused" class="btn-secondary" :disabled="loading" @click="toggleLive">{{ paused ? '返回实时' : '暂停刷新' }}</button><button class="btn-secondary" :disabled="loading" @click="refresh">刷新本轮过程</button></div></div>

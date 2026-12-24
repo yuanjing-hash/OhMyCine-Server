@@ -4,6 +4,13 @@ These are additive fields on the existing authenticated Follow APIs. Provider
 secrets, temporary links and SDK causes are never returned. Lists and history
 read only local state and never refresh credentials or query a provider.
 
+List and detail responses can include `last_run`, using the same run summary
+as the history endpoint. It is the most recent finished run referenced by the
+current active subscription, with matching policy, lifecycle, owner and error
+state. Hidden or cleared runs are omitted. This uses the existing batch read
+for `wait`. The next automatic check belongs to the subscription's
+`next_run_at`, never to every historical run.
+
 `GET /api/v1/follows`, `GET /api/v1/follows/{id}` and
 `GET /api/v1/follows/{id}/runs` may return `wait` on a summary:
 
@@ -81,6 +88,22 @@ by that window or not started) and `content_rejected` (invalid or unsafe actual
 metadata). `candidate_budget` counts exhausted windows, so a value of 1 does not
 mean one resource was checked. `selected` remains accepted task returns; content
 read failures and unstarted checks do not count as failed download submissions.
+
+`candidate_checks_interrupted` counts checks that started but did not finish
+before the window closed. These are included in both started and deferred
+counts. For example, 24 started, 4 interrupted and 35 deferred means 20
+finished, 4 interrupted and 31 unstarted. Older records may lack this count.
+When checks remain after the window closes, one of `candidate_time_limit`
+or `candidate_count_limit` is set to 1. The count limit takes precedence if
+both limits have been reached. The flags do not count resources.
+
+`content_preparation_failed` remains the total number of unsuccessful content
+checks. Optional, mutually exclusive subtotals distinguish unavailable magnet
+metadata (`content_magnet_unavailable`), an unverified source or required file
+(`content_source_unverified`), an expired share (`content_share_expired`) and
+timed-out reads (`content_timeout`). Other causes may contribute to the total.
+These subtotals and share-specific counters overlap with existing counts.
+An unverified source alone does not establish that a share expired.
 
 `follow_candidate_budget` means more inspection is deferred to later scheduled
 checks. `follow_content_unavailable` means actual files or their identities remain

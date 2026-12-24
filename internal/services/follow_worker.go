@@ -16,6 +16,7 @@ import (
 	serverlog "github.com/yuanjing-hash/OhMyCine-Server/internal/logging"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/mediarecognition"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -289,6 +290,9 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 				}
 				if item.Deferred {
 					deferredChecks++
+					if item.Started {
+						filterSummary["candidate_checks_interrupted"]++
+					}
 					continue
 				}
 				if item.Err != nil {
@@ -311,7 +315,7 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 						filterSummary["submit_failed"]++
 						observed = &retryObserved
 					} else {
-						filterSummary["content_preparation_failed"]++
+						countFollowContentFailure(filterSummary, item.Err)
 					}
 					if isCloudShareSource(item.Candidate.Item.SourceKind) {
 						filterSummary["share_selection_failed"]++
@@ -352,6 +356,11 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 			}
 			if (len(pool) > 0 || deferredChecks > 0) && (attempted >= maxFollowCandidateAttempts || prepareCtx.Err() != nil && ctx.Err() == nil) {
 				filterSummary["candidate_budget"]++
+				if attempted >= maxFollowCandidateAttempts {
+					filterSummary["candidate_count_limit"] = 1
+				} else {
+					filterSummary["candidate_time_limit"] = 1
+				}
 				candidateBudgetReached = true
 			}
 			break
@@ -404,7 +413,7 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 					filterSummary["content_rejected"]++
 					continue
 				}
-				filterSummary["content_preparation_failed"]++
+				countFollowContentFailure(filterSummary, refineErr)
 				lastSubmitMessage = safeErrorMessage(refineErr, "本次剩余缺集文件核验失败")
 				observeFollowRetry(&preparationObserved, refineErr, candidate, lastSubmitMessage)
 				continue
@@ -564,7 +573,7 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 			status = models.FollowRunSubmitted
 		}
 		if candidateBudgetReached {
-			message := fmt.Sprintf("本轮已开始核验 %d 个候选，%d 个候选延后检查；后续追更将从检查进度继续，未核实内容未提交下载", attempted, filterSummary["candidate_checks_deferred"])
+			message := followCandidateBudgetMessage(submitted, filterSummary)
 			return w.finish(run, subscription, status, models.FollowStatusActive, "follow_candidate_budget", message, snapshot, queryNames, len(candidates), filterSummary, submitted)
 		}
 		if preparationFailures > 0 {
@@ -581,6 +590,57 @@ func (w *FollowSearchWorker) Run(ctx context.Context, runtime JobRuntime, job Cl
 		return w.finish(run, subscription, models.FollowRunSubmitted, models.FollowStatusActive, "follow_submit_partial", lastSubmitMessage, snapshot, queryNames, len(candidates), filterSummary, submitted)
 	}
 	return w.finish(run, subscription, models.FollowRunSubmitted, models.FollowStatusActive, "", "", snapshot, queryNames, len(candidates), filterSummary, submitted)
+}
+
+// Keep provider details out of persisted summaries. Unclassified failures
+// contribute only to the existing total.
+var followContentFailures = []struct{ code, key, description string }{
+	{"resource_content_metadata_unavailable", "content_magnet_unavailable", "条磁力链接未取得文件清单"},
+	{CodeDownloadSourceInvalid, "content_source_unverified", "个资源未能确认来源或所需文件"},
+	{cloud.CodeShareExpired, "content_share_expired", "个分享已失效"},
+	{"resource_content_timeout", "content_timeout", "个资源读取文件清单超时"},
+}
+
+func countFollowContentFailure(summary map[string]int, err error) {
+	summary["content_preparation_failed"]++
+	code := ErrorCode(err)
+	for _, reason := range followContentFailures {
+		if code == reason.code {
+			summary[reason.key]++
+			return
+		}
+	}
+}
+
+func followCandidateBudgetMessage(submitted int, summary map[string]int) string {
+	outcome := "本轮未提交下载。"
+	if submitted > 0 {
+		outcome = fmt.Sprintf("本轮已提交 %d 个下载请求。", submitted)
+	}
+	var reasons []string
+	add := func(count int, description string) {
+		if count > 0 {
+			reasons = append(reasons, fmt.Sprintf("%d %s", count, description))
+		}
+	}
+	other := summary["content_preparation_failed"]
+	for _, reason := range followContentFailures {
+		add(summary[reason.key], reason.description)
+		other -= summary[reason.key]
+	}
+	add(other, "个资源未能核实文件内容")
+	add(summary["no_missing_coverage"], "个资源不符合本次缺集要求")
+	add(summary["content_rejected"], "个资源的文件信息未通过校验")
+	add(summary["cancelled_import"], "个资源曾取消入库，已跳过")
+	add(summary["offline_history_skipped"], "个资源曾离线下载超时，已跳过")
+	if len(reasons) > 0 {
+		outcome += strings.Join(reasons, "，") + "。"
+	}
+	limit := "本轮核验时间已用完"
+	if summary["candidate_count_limit"] > 0 {
+		limit = "本轮已达到核验数量上限"
+	}
+	return outcome + fmt.Sprintf("%s，还有 %d 个候选待下次追更检查。", limit, summary["candidate_checks_deferred"])
 }
 
 func isDefinitiveNoTaskRouteError(code string) bool {

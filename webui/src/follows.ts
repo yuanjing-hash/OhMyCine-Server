@@ -40,7 +40,7 @@ export interface FollowSummary {
   id: string; owner_id: number; owner_name?: string; media_type: 'tv'; tmdb_id: number; title: string; year?: number; poster_ref?: string
   status: FollowStatus; revision: number; snapshot: FollowExecutionSnapshot
   progress_target: number; progress_present: number; progress_missing: number; caught_up?: boolean
-  last_run_id?: string; last_run_at?: string; next_run_at?: string
+  last_run_id?: string; last_run?: FollowRunSummary; last_run_at?: string; next_run_at?: string
   last_error_code: string; last_error_message: string; created_at: string; updated_at: string
 }
 export interface FollowPage { list: FollowSummary[]; total: number; page: number; page_size: number }

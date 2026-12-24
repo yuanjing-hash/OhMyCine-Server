@@ -123,6 +123,7 @@ type FollowSummary struct {
 	ProgressPresent  int                     `json:"progress_present"`
 	ProgressMissing  int                     `json:"progress_missing"`
 	LastRunID        *string                 `json:"last_run_id,omitempty"`
+	LastRun          *FollowRunSummary       `json:"last_run,omitempty"`
 	LastRunAt        *time.Time              `json:"last_run_at,omitempty"`
 	NextRunAt        *time.Time              `json:"next_run_at,omitempty"`
 	LastErrorCode    string                  `json:"last_error_code"`
@@ -498,7 +499,7 @@ func (s *FollowService) List(actor Actor, page, pageSize int, status string) (Fo
 	if err := s.projectOwnerNames(list); err != nil {
 		return FollowPage{}, err
 	}
-	if err := s.projectCurrentWaits(rows, list); err != nil {
+	if err := s.projectCurrentRuns(actor, rows, list); err != nil {
 		return FollowPage{}, err
 	}
 	return FollowPage{List: list, Total: total, Page: page, PageSize: pageSize}, nil
@@ -518,7 +519,7 @@ func (s *FollowService) Get(actor Actor, id string) (FollowSummary, error) {
 	if err = s.projectOwnerNames(items); err != nil {
 		return FollowSummary{}, err
 	}
-	if err = s.projectCurrentWaits([]models.FollowSubscription{record}, items); err != nil {
+	if err = s.projectCurrentRuns(actor, []models.FollowSubscription{record}, items); err != nil {
 		return FollowSummary{}, err
 	}
 	return items[0], nil
@@ -664,27 +665,31 @@ func (s *FollowService) Runs(actor Actor, id string) ([]FollowRunSummary, error)
 	}
 	result := make([]FollowRunSummary, 0, len(rows))
 	for _, row := range rows {
-		visible := row.OwnerID == record.OwnerID
-		summary := map[string]int{}
-		_ = json.Unmarshal([]byte(row.FilterSummaryJSON), &summary)
-		var snapshot FollowExecutionSnapshot
-		if err := json.Unmarshal([]byte(row.ExecutionSnapshotJSON), &snapshot); err != nil {
-			row.ErrorMessage = ""
-			visible = false
-		} else {
-			access := jobResourceAccess{LibraryID: snapshot.MediaLibraryID, SiteIDs: snapshot.SiteIDs}
-			if !access.visible(actor) {
-				row.ErrorMessage = ""
-				visible = false
-			}
-		}
-		var wait *FollowWait
-		if visible {
-			wait = followRunWait(row, s.now())
-		}
-		result = append(result, FollowRunSummary{Wait: wait, ID: row.ID, JobID: row.JobID, Trigger: row.Trigger, Status: row.Status, SubscriptionRevision: row.SubscriptionRevision, SearchedNamesCount: row.SearchedNamesCount, Candidates: row.Candidates, Selected: row.Selected, FilterSummary: summary, ErrorCode: row.ErrorCode, ErrorMessage: row.ErrorMessage, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CreatedAt: row.CreatedAt})
+		summary, _ := followRunSummaryForActor(actor, record.OwnerID, row, s.now())
+		result = append(result, summary)
 	}
 	return result, nil
+}
+
+func followRunSummaryForActor(actor Actor, ownerID uint, row models.FollowRun, now time.Time) (FollowRunSummary, bool) {
+	counts := map[string]int{}
+	_ = json.Unmarshal([]byte(row.FilterSummaryJSON), &counts)
+	var snapshot FollowExecutionSnapshot
+	visible := row.OwnerID == ownerID && json.Unmarshal([]byte(row.ExecutionSnapshotJSON), &snapshot) == nil
+	access := jobResourceAccess{LibraryID: snapshot.MediaLibraryID, SiteIDs: snapshot.SiteIDs}
+	visible = visible && access.visible(actor)
+	var wait *FollowWait
+	if visible {
+		wait = followRunWait(row, now)
+	} else {
+		row.ErrorMessage = ""
+	}
+	return FollowRunSummary{
+		Wait: wait, ID: row.ID, JobID: row.JobID, Trigger: row.Trigger, Status: row.Status,
+		SubscriptionRevision: row.SubscriptionRevision, SearchedNamesCount: row.SearchedNamesCount,
+		Candidates: row.Candidates, Selected: row.Selected, FilterSummary: counts, ErrorCode: row.ErrorCode,
+		ErrorMessage: row.ErrorMessage, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CreatedAt: row.CreatedAt,
+	}, visible
 }
 
 func (s *FollowService) Enqueue(ctx context.Context, actor Actor, id, trigger string, request RequestContext) (string, error) {
