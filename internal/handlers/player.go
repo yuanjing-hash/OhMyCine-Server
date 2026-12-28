@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
+	serverlog "github.com/yuanjing-hash/OhMyCine-Server/internal/logging"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/middleware"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/services"
@@ -443,7 +444,7 @@ func (a *API) PlayerMediaEntryStream(c *gin.Context) {
 		}
 		check, err := a.signedProxy.CheckPlayerEntryDetails(c.Request.Context(), mustActor(c), id, c.GetHeader("User-Agent"), c.Request.RemoteAddr)
 		if err != nil {
-			writeError(c, a.log, err)
+			a.playerStreamError(c, "preflight", err)
 			return
 		}
 		success(c, http.StatusOK, check)
@@ -451,7 +452,7 @@ func (a *API) PlayerMediaEntryStream(c *gin.Context) {
 	}
 	stream, err := a.signedProxy.ResolvePlayerEntry(c.Request.Context(), mustActor(c), id, c.GetHeader("User-Agent"), c.Request.RemoteAddr)
 	if err != nil {
-		writeError(c, a.log, err)
+		a.playerStreamError(c, "resolve", err)
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -466,6 +467,16 @@ func (a *API) PlayerMediaEntryStream(c *gin.Context) {
 	}
 	c.Header("Location", stream.RedirectURL)
 	c.Status(http.StatusFound)
+}
+
+func (a *API) playerStreamError(c *gin.Context, stage string, err error) {
+	writeError(c, a.log, err)
+	if c.Writer.Status() == http.StatusBadGateway {
+		op := serverlog.OperationSignedProxy
+		op.Event(a.log.Error()).Str("request_id", middleware.RequestIDFrom(c)).
+			Str("stage", stage).Str("error_code", services.ErrorCode(err)).
+			Msg(op.Message("Player 播放直链解析失败"))
+	}
 }
 
 func mustActor(c *gin.Context) services.Actor {

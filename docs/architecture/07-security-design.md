@@ -140,6 +140,8 @@ Server 媒体目录的图片使用同一 device Bearer：`GET /api/v1/player/dis
 
 Player 115 直连播放仍按 entry/version ID 请求 Server；Server 在每次 GET/HEAD 中重新校验媒体库权限和 active managed artifact 后才返回短期 302。Windows/Android 的 loopback 播放桥仅向 Server origin 发送 device Bearer，跨 origin 重定向必须删除 Authorization、Cookie 和 provider-private Header，禁止将 device token 转发给 115/CDN。播放 URL、Header、signed STRM URL 和上游临时地址只存在于瞬时原生播放边界，不进入路由、配置、播放历史、日志或诊断。
 
+115 签发地址时可能附带可选的下载 Cookie。仅在播放直链缓存未命中且响应附带该 Cookie 时，Server 使用播放端的 User-Agent 向同一地址发起不含凭据的单字节请求（`Range: bytes=0-0`）。收到 206、范围和已知文件大小相符且读到首字节后，允许客户端直接跳转。需要 Cookie 才能访问的地址仍不签发给客户端。普通直链无需探测，Server 内部下载沿用下载凭据。播放接口遇到 502 时只记录请求 ID、失败阶段和错误码。
+
 Player 媒体变更使用同一 `/api/v1/player/*` Bearer 边界上的 12 秒有界长轮询，不使用 query token、Cookie、WebSocket subprotocol 或管理端 Job WebSocket。每次 poll 都重新认证设备/用户并按当前媒体库权限过滤；cursor 只是可持久化的断线恢复提示，不授予访问权。事件只包含逻辑媒体库 ID、content revision、受控 kind、时间和新 cursor；禁止包含绝对路径、115/provider ID、Emby/Jellyfin upstream ID/API Key、signed STRM、临时 URL 或原始错误。ready outbox 有界保留，过期 cursor 返回 `resync_required`，不为离线设备创建无界逐设备队列。
 
 Emby/Jellyfin 管理 API Key 继续使用 Connection provider/purpose 隔离的 AES-GCM envelope，只有刷新服务调用边界可以解密。`media_server_refresh` Job payload 只允许 target record ID；上游 library ID 仅作为私有目标配置保存，不进入目标 DTO、Job、日志或审计。外部客户端固定到已验证的 HTTP(S) endpoint，拒绝 credential-bearing redirect，限制超时和响应大小，并将认证/配置错误与可重试的网络不可用/限流明确分开。

@@ -202,6 +202,9 @@ type DirectURLRequest struct {
 	FileID    string
 	PickCode  string
 	UserAgent string
+	// ForRedirect asks for a URL the requesting client can follow via 302.
+	// Internal readers can supply additional headers and leave this unset.
+	ForRedirect bool
 }
 
 type TemporaryURL struct {

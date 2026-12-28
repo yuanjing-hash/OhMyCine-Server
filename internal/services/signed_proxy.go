@@ -494,7 +494,7 @@ func (s *SignedProxyService) resolveProvider(ctx context.Context, opaque string,
 				return ProxyRedirect{}, appError(CodeProxyTargetUnavailable, "播放文件已不在当前媒体库范围内", scopeErr)
 			}
 		}
-		temporary, err = driver.DirectURL(ctx, cloudpkg.DirectURLRequest{FileID: item.ID, PickCode: item.PickCode, UserAgent: userAgent})
+		temporary, err = driver.DirectURL(ctx, cloudpkg.DirectURLRequest{FileID: item.ID, PickCode: item.PickCode, UserAgent: userAgent, ForRedirect: true})
 	}
 	if err != nil {
 		if mapped := quarkPlaybackError(target.StorageType, err); mapped != nil {

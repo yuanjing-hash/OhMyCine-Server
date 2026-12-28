@@ -50,7 +50,7 @@ func TestDirectURLNormalizesSDKAcquisitionHeadersToUserAgentRequirement(t *testi
 		now: time.Now, jitter: func() time.Duration { return 0 },
 	}
 
-	temporary, err := client.DirectURL(context.Background(), cloud.DirectURLRequest{PickCode: "private-pickcode", UserAgent: "  " + userAgent + "  "})
+	temporary, err := client.DirectURL(context.Background(), cloud.DirectURLRequest{PickCode: "private-pickcode", UserAgent: "  " + userAgent + "  ", ForRedirect: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +95,28 @@ func TestDownloadResponseAuthStaysScopedThroughReadAndRedirect(t *testing.T) {
 	readSDK := &directURLSDK{bulkSDK: &bulkSDK{}, info: &pan115sdk.DownloadInfo{
 		Url: pan115sdk.FileDownloadUrl{Url: "https://cdn.example.test/start", Valid: true}, Header: headers,
 	}}
+	// A response cookie alone does not prove that the CDN requires it.
+	readSDK.info.FileSize = 4
+	status := http.StatusPartialContent
+	download := newDownloadHTTPClient()
+	download.Transport = shareReadTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.String() != readSDK.info.Url.Url || r.UserAgent() != userAgent ||
+			r.Header.Get("Range") != "bytes=0-0" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+			t.Error("direct playback check must use only the requested URL, range and client UA")
+		}
+		return &http.Response{StatusCode: status, Request: r, Header: http.Header{"Content-Range": {"bytes 0-0/4"}}, Body: io.NopCloser(strings.NewReader("b"))}, nil
+	})
+	client := &Client{sdk: readSDK, downloadHTTP: download, directRate: rate.NewLimiter(rate.Inf, 1), callSlots: make(chan struct{}, maxInFlightCalls), now: time.Now}
+	request := cloud.DirectURLRequest{PickCode: "pickcode", UserAgent: userAgent, ForRedirect: true}
+	link, err := client.DirectURL(context.Background(), request)
+	if err != nil || link.URL != readSDK.info.Url.Url || len(link.Headers) != 1 || link.Headers.Get("User-Agent") != userAgent {
+		t.Fatal("a proven anonymous range must allow direct playback")
+	}
+	status = http.StatusForbidden
+	link, err = client.DirectURL(context.Background(), request)
+	if err != nil || link.Headers.Get("Cookie") != "download_token=link-only" {
+		t.Fatal("an authenticated-only URL must stay incompatible with redirects")
+	}
 	for _, foreignFirst := range []bool{false, true} {
 		download := newDownloadHTTPClient()
 		calls := 0
