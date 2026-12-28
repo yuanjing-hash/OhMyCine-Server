@@ -193,6 +193,7 @@ func (NodeCredentialGrant) TableName() string { return "node_credential_grants" 
 type User struct {
 	ID                 uint           `gorm:"primaryKey" json:"id"`
 	DeletedAt          gorm.DeletedAt `gorm:"<-:update" json:"-"`
+	SortOrder          *int           `gorm:"<-:update" json:"-"`
 	Username           string         `gorm:"size:64;not null" json:"username"`
 	UsernameNormalized string         `gorm:"size:64;not null;uniqueIndex" json:"-"`
 	DisplayName        string         `gorm:"size:128;not null" json:"display_name"`

@@ -255,6 +255,21 @@ func (a *API) Users(c *gin.Context) {
 	success(c, http.StatusOK, gin.H{"list": data, "total": len(data)})
 }
 
+func (a *API) ReorderUsers(c *gin.Context) {
+	var input struct {
+		IDs []uint `json:"ids"`
+	}
+	if err := strictJSON(c, &input); err != nil {
+		writeError(c, a.log, invalid("用户顺序无效", err))
+		return
+	}
+	if err := a.admin.ReorderUsers(mustActor(c), input.IDs, middleware.RequestContextFrom(c)); err != nil {
+		writeError(c, a.log, err)
+		return
+	}
+	success(c, http.StatusOK, gin.H{"ids": input.IDs})
+}
+
 func (a *API) CreateUser(c *gin.Context) {
 	actor, _ := middleware.ActorFrom(c)
 	var input struct {

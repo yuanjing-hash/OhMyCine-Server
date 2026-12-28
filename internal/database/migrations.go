@@ -99,11 +99,15 @@ func schemaMigrationsThrough109() []migration {
 }
 
 func schemaMigrations() []migration {
-	return append(schemaMigrationsThrough109(), migration{Version: 110, Apply: migrateProviderDeletion}, migration{Version: 111, Apply: migrateCloudEmptyCleanup}, migration{Version: 112, Apply: migrateTGCloudSites}, migration{Version: 113, Apply: migrateMediaCatalogExclusions}, migration{Version: 114, Apply: migrateDownloaderOrder}, migration{Version: 115, Apply: migrateUserResourceAccessPolicies}, migration{Version: 116, Apply: migratePluginAccountSummary}, migration{Version: 117, Apply: migratePluginCatalogueSnapshots}, migration{Version: 118, Apply: migrateSiteSearchTimeout}, migration{Version: 119, Apply: migrateQuarkProviderTypes, DisableForeignKeys: true}, migration{Version: 120, Apply: migrateProviderObservations}, migration{Version: 121, Apply: migrateQuarkAccountBudgets}, migration{Version: 122, Apply: migrateSubscriptionCalendar}, migration{Version: 123, Apply: migrateMediaVersionUpgrades}, migration{Version: 124, Apply: migrateFollowPolicyDefaults}, migration{Version: 125, Apply: migrateBTSelectionGroups}, migration{Version: 126, Apply: migrateProviderOperations}, migration{Version: 127, Apply: migrateFollowWaitPreference}, migration{Version: 128, Apply: migrateUploadProgress}, migration{Version: 129, Apply: migrateOfflineAcquisitionPolicy}, migration{Version: 130, Apply: migrateCalendarAiringFinished}, migration{Version: 131, Apply: migrateAccountDeletion})
+	return append(schemaMigrationsThrough109(), migration{Version: 110, Apply: migrateProviderDeletion}, migration{Version: 111, Apply: migrateCloudEmptyCleanup}, migration{Version: 112, Apply: migrateTGCloudSites}, migration{Version: 113, Apply: migrateMediaCatalogExclusions}, migration{Version: 114, Apply: migrateDownloaderOrder}, migration{Version: 115, Apply: migrateUserResourceAccessPolicies}, migration{Version: 116, Apply: migratePluginAccountSummary}, migration{Version: 117, Apply: migratePluginCatalogueSnapshots}, migration{Version: 118, Apply: migrateSiteSearchTimeout}, migration{Version: 119, Apply: migrateQuarkProviderTypes, DisableForeignKeys: true}, migration{Version: 120, Apply: migrateProviderObservations}, migration{Version: 121, Apply: migrateQuarkAccountBudgets}, migration{Version: 122, Apply: migrateSubscriptionCalendar}, migration{Version: 123, Apply: migrateMediaVersionUpgrades}, migration{Version: 124, Apply: migrateFollowPolicyDefaults}, migration{Version: 125, Apply: migrateBTSelectionGroups}, migration{Version: 126, Apply: migrateProviderOperations}, migration{Version: 127, Apply: migrateFollowWaitPreference}, migration{Version: 128, Apply: migrateUploadProgress}, migration{Version: 129, Apply: migrateOfflineAcquisitionPolicy}, migration{Version: 130, Apply: migrateCalendarAiringFinished}, migration{Version: 131, Apply: migrateAccountDeletion}, migration{Version: 132, Apply: migrateAccountOrder})
 }
 
 func migrateAccountDeletion(db *gorm.DB) error {
 	return db.Exec("ALTER TABLE users ADD COLUMN deleted_at DATETIME").Error
+}
+
+func migrateAccountOrder(db *gorm.DB) error {
+	return db.Exec("ALTER TABLE users ADD COLUMN sort_order INTEGER").Error
 }
 
 func migratePluginAccountSummary(db *gorm.DB) error {

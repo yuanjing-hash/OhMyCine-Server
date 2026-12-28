@@ -172,7 +172,8 @@ func validateAuthorizationResource(db *gorm.DB, resourceType, resourceID string)
 
 func (s *AdminService) ListUsers() ([]UserSummary, error) {
 	var users []models.User
-	if err := s.db.Order("id").Find(&users).Error; err != nil {
+	// Unranked accounts keep creation order after the last saved position.
+	if err := s.db.Order("is_owner DESC, sort_order IS NULL, sort_order, id").Find(&users).Error; err != nil {
 		return nil, err
 	}
 	result := make([]UserSummary, 0, len(users))
@@ -188,6 +189,50 @@ func (s *AdminService) ListUsers() ([]UserSummary, error) {
 		result = append(result, UserSummary{ID: user.ID, Username: user.Username, DisplayName: user.DisplayName, Status: user.Status, IsOwner: user.IsOwner, Roles: roles, AuthorizationRules: rules, LastLoginAt: user.LastLoginAt, CreatedAt: user.CreatedAt})
 	}
 	return result, nil
+}
+
+func (s *AdminService) ReorderUsers(actor Actor, ids []uint, request RequestContext) error {
+	if !actor.Can(authz.PermissionUsersRead) || !actor.Can(authz.PermissionUsersUpdate) {
+		return appError(CodePermissionDenied, "无权调整用户顺序", nil)
+	}
+	if len(ids) == 0 {
+		return appError(CodeInvalidRequest, "用户顺序不能为空", nil)
+	}
+	positions := make(map[uint]int, len(ids))
+	for index, id := range ids {
+		if id == 0 || positions[id] != 0 {
+			return appError(CodeInvalidRequest, "用户顺序包含无效或重复的账号", nil)
+		}
+		positions[id] = index + 1
+	}
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var users []models.User
+		if err := tx.Select("id", "is_owner", "sort_order").Find(&users).Error; err != nil {
+			return err
+		}
+		if len(users) != len(ids) {
+			return appError(CodeConflict, "用户列表已变化，请刷新后重试", nil)
+		}
+		for _, user := range users {
+			position, ok := positions[user.ID]
+			if !ok {
+				return appError(CodeConflict, "用户列表已变化，请刷新后重试", nil)
+			}
+			if user.IsOwner {
+				if position != 1 {
+					return appError(CodeInvalidRequest, "超级管理员必须排在首位", nil)
+				}
+				continue
+			}
+			if user.SortOrder != nil && *user.SortOrder == position {
+				continue
+			}
+			if err := tx.Model(&user).UpdateColumn("sort_order", position).Error; err != nil {
+				return err
+			}
+		}
+		return s.audit.Record(tx, &actor.User.ID, "users.reorder", "user", "all", "success", map[string]any{"count": len(ids)}, request)
+	})
 }
 
 type CreateUserInput struct {

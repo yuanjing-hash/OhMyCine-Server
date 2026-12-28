@@ -175,6 +175,7 @@ func New(cfg config.Config, api *handlers.API, auth *services.AuthService, log z
 	protected.GET("/discovery/images/:provider/:token", middleware.RequireAnyPermission(authz.PermissionDiscoveryRead, authz.PermissionMediaLibrariesRead), api.DiscoveryImage)
 	protected.GET("/permissions", middleware.RequirePermission(authz.PermissionRolesRead), api.Permissions)
 	protected.GET("/users", middleware.RequirePermission(authz.PermissionUsersRead), api.Users)
+	protected.PUT("/users/order", middleware.RequirePermission(authz.PermissionUsersRead), middleware.RequirePermission(authz.PermissionUsersUpdate), api.ReorderUsers)
 	protected.POST("/users", middleware.RequirePermission(authz.PermissionUsersCreate), api.CreateUser)
 	protected.PATCH("/users/:id", middleware.RequirePermission(authz.PermissionUsersUpdate), api.UpdateUser)
 	protected.POST("/users/:id/disable", middleware.RequirePermission(authz.PermissionUsersDisable), func(c *gin.Context) { api.SetUserEnabled(c, false) })
