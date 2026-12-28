@@ -96,7 +96,15 @@ async function resetUserPassword() {
   }
   finally { passwordSavingVersion.value = null; if (!disposed) saving.value = false }
 }
-async function deleteUser() { if (!selected.value || !window.confirm(`确认删除用户 ${selected.value.username}？此操作不可撤销。`)) return; const id = selected.value.id; await run(async () => { await api(`/api/v1/users/${id}`, { method: 'DELETE', body: '{}' }); selectedID.value = null; notice.value = '用户已删除' }) }
+async function deleteUser() {
+  const user = selected.value
+  if (!user || !window.confirm(`确认删除用户 ${user.username}？\n\n该用户将退出所有设备，订阅、个人计划任务、收藏和播放记录将被删除。已入库的媒体文件和下载任务记录会保留。\n\n此操作不可撤销。`)) return
+  await run(async () => {
+    await api(`/api/v1/users/${user.id}`, { method: 'DELETE', body: '{}' })
+    selectedID.value = null
+    notice.value = '用户已删除'
+  })
+}
 
 async function run(action: () => Promise<void>) { saving.value = true; error.value = ''; notice.value = ''; try { await action(); if (!disposed) await load() } catch (reason) { if (!disposed) error.value = message(reason) } finally { if (!disposed) saving.value = false } }
 function message(reason: unknown) { return reason instanceof Error ? reason.message : '操作失败' }
