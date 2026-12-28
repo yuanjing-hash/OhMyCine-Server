@@ -89,9 +89,12 @@ func TestFollowTransferFirstUsesVerifiedShareThenOnlyRemainingTorrentLeaf(t *tes
 			if strings.HasPrefix(mode, "offline-") || strings.HasPrefix(mode, "live-") {
 				snapshot.Filters.MinSeeders = 1
 			}
+			var releaseMagnet chan struct{}
+			var returnedLate chan bool
 			if mode == "preparation-deadline" {
-				// Both candidates enter one read window; the magnet stays owned
-				// until cancellation while the share has time to prepare normally.
+				// The share finishes in time. Hold a valid magnet result past cancellation.
+				releaseMagnet = make(chan struct{})
+				returnedLate = make(chan bool, 1)
 				snapshot.Filters.AcquisitionPreference = FollowAcquisitionExistingOrder
 				f.worker.preparationTimeout = 2 * time.Second
 			}
@@ -163,7 +166,12 @@ func TestFollowTransferFirstUsesVerifiedShareThenOnlyRemainingTorrentLeaf(t *tes
 				}
 				if mode == "preparation-deadline" {
 					<-ctx.Done()
-					return resourcecontent.Manifest{}, ctx.Err()
+					select {
+					case <-releaseMagnet:
+						returnedLate <- true
+					case <-time.After(3 * time.Second):
+						returnedLate <- false
+					}
 				}
 				return manifest, nil
 			}))
@@ -178,6 +186,17 @@ func TestFollowTransferFirstUsesVerifiedShareThenOnlyRemainingTorrentLeaf(t *tes
 				t.Cleanup(func() { _ = f.follows.db.Callback().Create().Remove("preference:uncertain") })
 			}
 			run := f.run(t)
+			if mode == "preparation-deadline" {
+				close(releaseMagnet)
+				select {
+				case late := <-returnedLate:
+					if !late {
+						t.Fatal("follow waited for a cancelled magnet read to finish")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("magnet resolver did not observe cancellation")
+				}
+			}
 			if mode == "uncertain-write" {
 				var claims []models.FollowEpisodeClaim
 				if err := f.follows.db.Where("subscription_id=? AND state <> ?", subscription.ID, "imported").Find(&claims).Error; err != nil {
@@ -236,6 +255,9 @@ func TestFollowTransferFirstUsesVerifiedShareThenOnlyRemainingTorrentLeaf(t *tes
 				var frozen downloadSourceEnvelope
 				if err := json.Unmarshal([]byte(plaintext), &frozen); err != nil {
 					t.Fatal(err)
+				}
+				if mode == "preparation-deadline" && frozen.ShareSelection == nil {
+					t.Fatal("only the verified share should be submitted")
 				}
 				if len(frozen.Torrent) > 0 {
 					if strings.HasPrefix(mode, "offline-") && (task.DownloaderID == nil || *task.DownloaderID != "follow-preview-115") {
