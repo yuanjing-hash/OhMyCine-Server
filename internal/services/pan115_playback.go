@@ -130,14 +130,16 @@ func (p *pan115PlaybackCoordinator) Resolve(ctx context.Context, opaque string, 
 			return cloudpkg.TemporaryURL{}, appError(CodeProxyUpstreamUnavailable, "115 多设备播放暂时不可用", err)
 		}
 	}
-	temporary, err := driver.DirectURL(ctx, cloudpkg.DirectURLRequest{FileID: item.ID, PickCode: item.PickCode, UserAgent: userAgent})
+	temporary, err := driver.DirectURL(ctx, cloudpkg.DirectURLRequest{FileID: item.ID, PickCode: item.PickCode, UserAgent: userAgent, ForRedirect: true})
 	if lease.Role == models.Pan115PlaybackRoleSecondary {
 		p.scheduleCleanup(lease.ID, err != nil, "")
 	}
 	if err != nil {
 		return cloudpkg.TemporaryURL{}, err
 	}
-	serverlog.OperationPan115MultiDevicePlayback.Event(p.log.Info()).Str("lease_id", lease.ID).Str("role", lease.Role).Msg(serverlog.OperationPan115MultiDevicePlayback.Message("已签发播放直链"))
+	if proxyHeadersCompatible(temporary.Headers, userAgent) {
+		serverlog.OperationPan115MultiDevicePlayback.Event(p.log.Info()).Str("lease_id", lease.ID).Str("role", lease.Role).Msg(serverlog.OperationPan115MultiDevicePlayback.Message("已取得可直接跳转的播放地址"))
+	}
 	return temporary, nil
 }
 

@@ -1494,15 +1494,24 @@ func (c *Client) DirectURL(ctx context.Context, request cloud.DirectURLRequest) 
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return cloud.TemporaryURL{}, cloud.Error(cloud.CodeResponseInvalid, false, errors.New("115 returned an invalid direct URL"))
 	}
-	// sdkAdapter separates response download credentials from account API
-	// headers. Preserve the actual requirements for reads and 302 capability
-	// checks; an ordinary UA-only link retains its existing direct-play behavior.
+	// A downurl Set-Cookie can be optional. Internal reads keep it. Only
+	// redirects check whether this URL works with the client UA alone.
 	headers := make(http.Header)
 	if request.UserAgent != "" {
 		headers.Set("User-Agent", request.UserAgent)
 	}
 	if cookie := info.Header.Get("Cookie"); cookie != "" {
-		headers.Set("Cookie", cookie)
+		needsCookie := true
+		if request.ForRedirect {
+			ok, err := c.checkRedirectRange(ctx, parsed, request.UserAgent, int64(info.FileSize))
+			if err != nil {
+				return cloud.TemporaryURL{}, cloud.Error(cloud.CodeUnavailable, true, err)
+			}
+			needsCookie = !ok
+		}
+		if needsCookie {
+			headers.Set("Cookie", cookie)
+		}
 	}
 	return cloud.TemporaryURL{URL: parsed.String(), Headers: headers, ExpiresAt: directURLExpiry(parsed, time.Now().UTC())}, nil
 }
