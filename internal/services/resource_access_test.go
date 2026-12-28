@@ -350,10 +350,40 @@ func TestUserResourceAccessTransactionsAndLegacyGrantBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	save(owner, target.User.ID, get(target.User.ID))
+	if err := admin.SetUserEnabled(owner, target.User.ID, true, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	// Both the download and its job still reference the old account.
+	job := historyJob(t, queue, target.User.ID, "cancelled-download", models.JobStatusCancelled)
+	download := models.DownloadTask{ID: "cancelled", JobID: job.ID, OwnerID: target.User.ID, Phase: models.DownloadTaskStatusCancelled, FinishedAt: job.FinishedAt}
+	if err := db.Create(&download).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := queue.clock.Now()
+	expires := now.AddDate(0, 0, 1)
+	session := models.Session{ID: "old", UserID: target.User.ID, TokenHash: tokenHash("old"), CreatedAt: now, LastSeenAt: now, IdleExpiresAt: expires, AbsoluteExpiresAt: expires}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := admin.DeleteUser(owner, target.User.ID, RequestContext{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Model(&models.UserResourceAccessPolicy{}).Where("user_id = ?", target.User.ID).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("deleted user retains policy: %d %v", count, err)
+	}
+	if err := db.Model(&models.Session{}).Where("user_id = ? AND revoked_at IS NULL", target.User.ID).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("deleted user retains session: %d %v", count, err)
+	}
+	if err := admin.SetUserEnabled(owner, target.User.ID, true, RequestContext{}); ErrorCode(err) != CodeNotFound {
+		t.Fatalf("re-enable deleted user: %v", err)
+	}
+	replacement, err := admin.CreateUser(owner, CreateUserInput{Username: target.User.Username, Password: "replacement-password"}, RequestContext{})
+	if err != nil || replacement.ID == target.User.ID {
+		t.Fatalf("recreate username: id=%d err=%v", replacement.ID, err)
+	}
+	if err := db.Model(&models.DownloadTask{}).Joins("JOIN jobs ON jobs.id = download_tasks.job_id").
+		Where("download_tasks.id = ? AND download_tasks.owner_id = ? AND jobs.owner_id = ?", download.ID, target.User.ID, target.User.ID).
+		Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("cancelled history lost or reassigned: %d %v", count, err)
 	}
 }

@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 const (
 	UserStatusActive   = "active"
@@ -187,17 +191,18 @@ type NodeCredentialGrant struct {
 func (NodeCredentialGrant) TableName() string { return "node_credential_grants" }
 
 type User struct {
-	ID                 uint       `gorm:"primaryKey" json:"id"`
-	Username           string     `gorm:"size:64;not null" json:"username"`
-	UsernameNormalized string     `gorm:"size:64;not null;uniqueIndex" json:"-"`
-	DisplayName        string     `gorm:"size:128;not null" json:"display_name"`
-	PasswordHash       string     `gorm:"not null" json:"-"`
-	Status             string     `gorm:"size:16;not null;index" json:"status"`
-	IsOwner            bool       `gorm:"not null;default:false" json:"is_owner"`
-	AuthzVersion       uint64     `gorm:"not null;default:1" json:"authz_version"`
-	LastLoginAt        *time.Time `json:"last_login_at"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID                 uint           `gorm:"primaryKey" json:"id"`
+	DeletedAt          gorm.DeletedAt `gorm:"<-:update" json:"-"`
+	Username           string         `gorm:"size:64;not null" json:"username"`
+	UsernameNormalized string         `gorm:"size:64;not null;uniqueIndex" json:"-"`
+	DisplayName        string         `gorm:"size:128;not null" json:"display_name"`
+	PasswordHash       string         `gorm:"not null" json:"-"`
+	Status             string         `gorm:"size:16;not null;index" json:"status"`
+	IsOwner            bool           `gorm:"not null;default:false" json:"is_owner"`
+	AuthzVersion       uint64         `gorm:"not null;default:1" json:"authz_version"`
+	LastLoginAt        *time.Time     `json:"last_login_at"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
 type Role struct {

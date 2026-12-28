@@ -330,17 +330,54 @@ func (s *AdminService) DeleteUser(actor Actor, userID uint, request RequestConte
 		if user.IsOwner {
 			return appError(CodeOwnerProtected, "实例 owner 不能被删除", nil)
 		}
-		if err := tx.Where("user_id = ?", userID).Delete(&models.UserResourceAccessPolicy{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Delete(&user).Error; err != nil {
-			return err
+		if err := removeAccount(tx, userID); err != nil {
+			return appError(CodeInternalError, "清理账户关联数据失败，未删除账户", err)
 		}
 		if err := s.ensureAdminRemains(tx); err != nil {
 			return err
 		}
 		return s.audit.Record(tx, &actor.User.ID, "users.delete", "user", uintID(user.ID), "success", map[string]any{"username": user.Username}, request)
 	})
+}
+
+// Jobs and media operations retain their original owner ID, including after
+// history is cleared. Keep only an anonymous, non-login identity for those FKs.
+func removeAccount(tx *gorm.DB, userID uint) error {
+	// Soft deletion does not fire ON DELETE CASCADE. Remove the account's
+	// private data and schedules here, in the same transaction as the audit.
+	for _, statement := range []string{
+		"DELETE FROM sessions WHERE user_id = ?",
+		"DELETE FROM device_tokens WHERE user_id = ?",
+		"DELETE FROM user_roles WHERE user_id = ?",
+		"DELETE FROM user_authorization_rules WHERE user_id = ?",
+		"DELETE FROM user_resource_access_policies WHERE user_id = ?",
+		"DELETE FROM schedule_definitions WHERE owner_id = ?",
+		"DELETE FROM follow_subscriptions WHERE owner_id = ?",
+		"DELETE FROM media_acquisitions WHERE owner_id = ?",
+		"DELETE FROM media_catalog_deletion_previews WHERE actor_id = ?",
+		"DELETE FROM media_library_structure_repair_drafts WHERE owner_id = ?",
+		"DELETE FROM media_library_structure_review_sessions WHERE owner_id = ?",
+		"DELETE FROM notification_receipts WHERE user_id = ?",
+		"DELETE FROM player_media_collections WHERE owner_id = ?",
+		"DELETE FROM player_media_favorites WHERE user_id = ?",
+		"DELETE FROM player_playback_history WHERE user_id = ?",
+		"DELETE FROM player_playback_history_revisions WHERE user_id = ?",
+		"DELETE FROM plugin_browser_states WHERE owner_id = ?",
+		"DELETE FROM plugin_install_previews WHERE created_by = ?",
+		"DELETE FROM plugin_online_playback_receipts WHERE user_id = ?",
+		"DELETE FROM plugin_resource_claims WHERE owner_id = ?",
+	} {
+		if err := tx.Exec(statement, userID).Error; err != nil {
+			return err
+		}
+	}
+	// ':' is outside the allowed username alphabet. Reusing the original
+	// name creates a new account with a new ID and no access to this history.
+	return tx.Model(&models.User{}).Where("id = ?", userID).Updates(map[string]any{
+		"username": "", "username_normalized": "deleted:" + uintID(userID), "display_name": "已删除用户",
+		"password_hash": "", "last_login_at": nil, "status": models.UserStatusDisabled,
+		"authz_version": gorm.Expr("authz_version + 1"), "deleted_at": tx.NowFunc().UTC(),
+	}).Error
 }
 
 func (s *AdminService) ReplaceUserRoles(actor Actor, userID uint, roleIDs []uint, request RequestContext) error {

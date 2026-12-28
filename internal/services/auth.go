@@ -216,6 +216,19 @@ func (s *AuthService) SetupOwner(input SetupInput, request RequestContext) (Acto
 	return actor, token, nil
 }
 
+// Password verification precedes the write transaction. A concurrent account
+// deletion must not issue a new session against the retained history ID.
+func recordAccountLogin(tx *gorm.DB, user *models.User, now time.Time) error {
+	result := tx.Model(user).Where("status = ?", models.UserStatusActive).Update("last_login_at", now)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return appError(CodeInvalidCredentials, "用户名或密码错误", nil)
+	}
+	return nil
+}
+
 func (s *AuthService) Login(username, password, userAgent string, request RequestContext) (Actor, string, error) {
 	user, actor, key, err := s.verifyLogin(username, password, request, "auth.login")
 	if err != nil {
@@ -223,8 +236,7 @@ func (s *AuthService) Login(username, password, userAgent string, request Reques
 	}
 	var token string
 	err = s.db.Transaction(func(tx *gorm.DB) error {
-		now := s.now().UTC()
-		if err := tx.Model(&user).Update("last_login_at", now).Error; err != nil {
+		if err := recordAccountLogin(tx, &user, s.now().UTC()); err != nil {
 			return err
 		}
 		var err error
@@ -290,6 +302,9 @@ func (s *AuthService) DeviceLogin(username, password, deviceID, deviceName strin
 	var device models.DeviceToken
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		now := s.now().UTC()
+		if err := recordAccountLogin(tx, &user, now); err != nil {
+			return err
+		}
 		deviceHash := textHash(deviceID)
 		if err := tx.Model(&models.DeviceToken{}).
 			Where("user_id = ? AND device_id_hash = ? AND client_kind = ? AND revoked_at IS NULL", user.ID, deviceHash, deviceClientKind).
@@ -311,9 +326,6 @@ func (s *AuthService) DeviceLogin(username, password, deviceID, deviceName strin
 			IdleExpiresAt: now.Add(s.config.DeviceTokenIdleTTL), AbsoluteExpiresAt: now.Add(s.config.DeviceTokenMaxTTL),
 		}
 		if err := tx.Create(&device).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&user).Update("last_login_at", now).Error; err != nil {
 			return err
 		}
 		return s.audit.Record(tx, &user.ID, "player.auth.login", "device", device.ID, "success", map[string]any{"device_name": deviceName}, request)

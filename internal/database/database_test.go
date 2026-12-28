@@ -1576,6 +1576,9 @@ func TestSeedNormalUserRolePreservesExistingAccountsAndTemplateIdentity(t *testi
 	if err := migrateAuthFoundation(db); err != nil {
 		t.Fatal(err)
 	}
+	if err := migrateAccountDeletion(db); err != nil {
+		t.Fatal(err)
+	}
 	user := models.User{Username: "existing", UsernameNormalized: "existing", DisplayName: "Existing", PasswordHash: "fixture", Status: models.UserStatusActive, AuthzVersion: 7}
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatal(err)
@@ -1619,6 +1622,9 @@ func TestSeedNormalUserRolePreservesCustomUserAlongsideSystemTemplate(t *testing
 	sqlDB, _ := db.DB()
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := migrateAuthFoundation(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateAccountDeletion(db); err != nil {
 		t.Fatal(err)
 	}
 	role := models.Role{Code: "user", Name: "定制用户", Description: "保留我的设置", Kind: models.RoleKindCustom, Active: true}
