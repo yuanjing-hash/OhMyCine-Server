@@ -1417,6 +1417,7 @@ DELETE /api/v1/files/{connection_id}/delete  # 删除文件
 
 # ====== 用户管理 ======
 GET    /api/v1/users                         # users.read
+PUT    /api/v1/users/order                   # users.read + users.update，按 ids 保存账户顺序，Owner 固定首位
 POST   /api/v1/users                         # users.create
 PATCH  /api/v1/users/{id}                    # users.update
 POST   /api/v1/users/{id}/disable            # users.disable

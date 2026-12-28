@@ -59,6 +59,54 @@ type testEnvelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+func TestUserOrderKeepsOwnerFirstAndAppendsNewUsers(t *testing.T) {
+	client := newTestClient(t)
+	ownerID := uint(client.setup(t)["user"].(map[string]any)["id"].(float64))
+	add := func(name, status string) models.User {
+		t.Helper()
+		user := models.User{Username: name, UsernameNormalized: name, DisplayName: name, Status: status, PasswordHash: "unused"}
+		if err := client.db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		return user
+	}
+	checkOrder := func(want ...uint) {
+		t.Helper()
+		status, response := client.request(t, http.MethodGet, "/api/v1/users", nil, false)
+		var data struct{ List []services.UserSummary }
+		if status != http.StatusOK || json.Unmarshal(response.Data, &data) != nil {
+			t.Fatalf("list users: %d %s", status, response.Message)
+		}
+		var got []uint
+		for _, user := range data.List {
+			got = append(got, user.ID)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("user order=%v, want %v", got, want)
+		}
+	}
+	first := add("first", models.UserStatusActive)
+	second := add("second", models.UserStatusDisabled)
+	checkOrder(ownerID, first.ID, second.ID)
+	path := "/api/v1/users/order"
+	order := []uint{ownerID, second.ID, first.ID}
+	status, response := client.request(t, http.MethodPut, path, map[string]any{"ids": order}, true)
+	var data struct{ IDs []uint }
+	if status != http.StatusOK || json.Unmarshal(response.Data, &data) != nil || !reflect.DeepEqual(data.IDs, order) {
+		t.Fatalf("save order: %d %s %s", status, response.Message, response.Data)
+	}
+	status, _ = client.request(t, http.MethodPut, path, map[string]any{"ids": []uint{first.ID, ownerID, second.ID}}, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("moving owner returned %d", status)
+	}
+	third := add("third", models.UserStatusActive)
+	checkOrder(ownerID, second.ID, first.ID, third.ID)
+	var current models.User
+	if err := client.db.First(&current, second.ID).Error; err != nil || !current.UpdatedAt.Equal(second.UpdatedAt) || current.AuthzVersion != second.AuthzVersion {
+		t.Fatalf("reorder changed account metadata: %v", err)
+	}
+}
+
 func TestUserResourceAccessRoutesEnforceRevisionAndCSRF(t *testing.T) {
 	client := newTestClient(t)
 	path := "/api/v1/users/2/resource-access"

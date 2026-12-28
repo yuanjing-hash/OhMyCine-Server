@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, APIError, clearCSRFToken } from '@/api/client'
 import { Permissions } from '@/auth/generated-permissions'
 import SecretInput from '@/components/SecretInput.vue'
+import UserOrderList from '@/components/UserOrderList.vue'
 import UserResourceAccessPanel from '@/components/UserResourceAccessPanel.vue'
 import { authorizationResourceOptions, resourceStatusLabel, resourceTypeLabel } from '@/resource-access'
 import { useAuthStore } from '@/stores/auth'
@@ -127,7 +128,25 @@ onBeforeUnmount(() => { disposed = true; selectionVersion.value++; clearPassword
     <div v-if="loading" class="text-subtle mt-8">正在加载用户…</div>
     <div v-else-if="users.length === 0" class="text-subtle panel mt-8">尚无用户。</div>
     <div v-else class="mt-7 grid gap-5 xl:grid-cols-[minmax(16rem,.55fr)_minmax(32rem,1.45fr)]">
-      <div class="panel p-2"><button v-for="user in users" :key="user.id" class="semantic-list-item mb-1 w-full p-3 text-left" :class="{ 'semantic-list-item--selected': selectedID === user.id }" @click="selectedID = user.id"><div class="flex items-center justify-between gap-3"><strong>{{ user.display_name }}</strong><span class="status-chip" :class="user.status === 'active' ? 'status-chip--ready' : ''">{{ user.is_owner ? 'OWNER' : user.status }}</span></div><div class="text-subtle mt-1 text-xs">@{{ user.username }} · {{ user.roles.map(roleLabel).join('、') || '无角色' }}</div></button></div>
+      <UserOrderList
+        v-slot="{ user }"
+        v-model="users"
+        v-model:saving="saving"
+        :can-sort="auth.can(Permissions.UsersRead) && auth.can(Permissions.UsersUpdate)"
+      >
+        <button
+          type="button" class="semantic-list-item min-w-0 flex-1 p-3 text-left"
+          :class="{ 'semantic-list-item--selected': selectedID === user.id }"
+          :aria-pressed="selectedID === user.id"
+          @click="selectedID = user.id"
+        >
+          <span class="flex items-center justify-between gap-3">
+            <strong class="break-words min-w-0">{{ user.display_name }}</strong>
+            <span class="status-chip" :class="user.status === 'active' ? 'status-chip--ready' : ''">{{ user.is_owner ? 'OWNER' : user.status }}</span>
+          </span>
+          <span class="text-subtle mt-1 block break-words text-xs">@{{ user.username }} · {{ user.roles.map(roleLabel).join('、') || '无角色' }}</span>
+        </button>
+      </UserOrderList>
       <section v-if="selected" class="panel">
         <div class="flex items-start justify-between gap-4"><div><h2 class="m-0">{{ selected.display_name }}</h2><p class="text-subtle mt-1 text-sm">@{{ selected.username }} · 创建于 {{ new Date(selected.created_at).toLocaleString() }}</p></div><span v-if="selected.is_owner" class="status-chip status-chip--planned">实例 Owner</span></div>
         <div class="mt-6 grid gap-5 md:grid-cols-2">
