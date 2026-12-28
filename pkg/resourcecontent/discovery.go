@@ -118,7 +118,13 @@ func (d *discovery) discoverDHT(ctx context.Context, identity Identity, emit fun
 	if err != nil {
 		return invalid("dht_lookup_failed", ErrUnavailable)
 	}
-	defer func() { traversal.Close(); <-traversal.Finished() }()
+	defer func() {
+		traversal.Close()
+		// In-flight get_peers queries must deliver their replies before the
+		// traversal can finish. Drain them without admitting any more peers.
+		for range traversal.Peers {
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():

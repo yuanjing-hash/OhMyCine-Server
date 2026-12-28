@@ -164,8 +164,8 @@ func (s *SiteService) readContentShared(ctx context.Context, key string, load fu
 					flight.cancel()
 				}}
 				result, err := load(ownedContext)
-				owned := work.Err() == nil
-				if err != nil && errors.Is(work.Err(), context.DeadlineExceeded) {
+				workErr := ownedContext.Err()
+				if errors.Is(workErr, context.DeadlineExceeded) {
 					err = appError("resource_content_timeout", "实际文件读取在本次有限窗口内未完成，可稍后重试；未创建下载任务", nil)
 				}
 				cancel()
@@ -174,7 +174,7 @@ func (s *SiteService) readContentShared(ctx context.Context, key string, load fu
 				if state.flights[key] == flight {
 					delete(state.flights, key)
 				}
-				if err == nil && owned && !flight.retiring && result.ExpiresAt.After(s.now()) {
+				if err == nil && workErr == nil && !flight.retiring && result.ExpiresAt.After(s.now()) {
 					for id, cached := range state.cache {
 						if !cached.ExpiresAt.After(s.now()) {
 							delete(state.cache, id)
@@ -215,22 +215,8 @@ func (s *SiteService) readContentShared(ctx context.Context, key string, load fu
 		}()
 		select {
 		case <-ctx.Done():
-			state.mu.Lock()
-			otherLive := false
-			for id, waiting := range flight.waiterContexts {
-				if id != waiterID && waiting.Err() == nil {
-					otherLive = true
-					break
-				}
-			}
-			if !otherLive {
-				flight.retiring = true
-				flight.cancel()
-			}
-			state.mu.Unlock()
-			if !otherLive {
-				<-flight.done
-			}
+			// The last waiter cancels work in the defer above. The reader keeps
+			// its key and permit until I/O exits, independently of this deadline.
 			return inspectedContent{}, ctx.Err()
 		case <-flight.done:
 			if err := ctx.Err(); err != nil {
