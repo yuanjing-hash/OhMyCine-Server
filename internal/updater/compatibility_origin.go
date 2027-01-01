@@ -79,6 +79,12 @@ func (c *CatalogCompatibility) CompleteInitialization() error {
 	if err != nil || identity != c.reservedIdentity {
 		return coded(CodeCompatibilityRequired, errors.New("fresh database identity changed during initialization"))
 	}
+	// Keep the live reservation strict. Only the identity saved for future
+	// boots needs to survive a remount.
+	identity, err = initializedDatabaseIdentity(c.databasePath, identity)
+	if err != nil {
+		return coded(CodeCompatibilityRequired, errors.New("initialized database identity cannot be recorded"))
+	}
 	digest, err := hashFile(c.executable, MaxCandidateBytes)
 	if err != nil {
 		return coded(CodeCompatibilityRequired, errors.New("initializing binary identity cannot be verified"))
@@ -108,7 +114,7 @@ func (c *CatalogCompatibility) checkInitializedOrigin() error {
 		return coded(CodeCompatibilityRequired, errors.New("initialization provenance belongs to another database or runtime"))
 	}
 	identity, err := databaseFileIdentity(c.databasePath)
-	if err != nil || identity != origin.FileIdentity {
+	if err != nil || (identity != origin.FileIdentity && !matchesRemountedDatabase(c.databasePath, c.originPath(), origin.FileIdentity, identity)) {
 		return coded(CodeCompatibilityRequired, errors.New("initialized database identity changed"))
 	}
 	c.allowed = true
