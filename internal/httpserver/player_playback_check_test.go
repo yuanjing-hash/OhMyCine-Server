@@ -1,18 +1,53 @@
 package httpserver
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/services"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 )
 
+type playerSidecarDriver struct {
+	routerCloudDriver
+	files []cloud.Item
+}
+
+func (d *playerSidecarDriver) List(ctx context.Context, parent string, page cloud.PageRequest) (cloud.Page, error) {
+	if parent != "root-1" {
+		return d.routerCloudDriver.List(ctx, parent, page)
+	}
+	video, _ := d.Stat(ctx, "video-1")
+	return cloud.Page{Items: append([]cloud.Item{video}, d.files...)}, nil
+}
+
+func (d *playerSidecarDriver) Stat(ctx context.Context, id string) (cloud.Item, error) {
+	for _, file := range d.files {
+		if file.ID == id {
+			return file, nil
+		}
+	}
+	return d.routerCloudDriver.Stat(ctx, id)
+}
+
+func (d *playerSidecarDriver) OpenRead(ctx context.Context, request cloud.ReadRequest) (cloud.ReadResult, error) {
+	file, err := d.Stat(ctx, request.FileID)
+	if err != nil {
+		return cloud.ReadResult{}, err
+	}
+	return cloud.ReadResult{Body: io.NopCloser(strings.NewReader(file.Name)), TotalSize: &file.Size}, nil
+}
+
 func TestPlayerPlaybackCheckHTTPContract(t *testing.T) {
-	client := newTestClient(t)
+	driver := &playerSidecarDriver{}
+	client := newTestClient(t, driver)
 	client.setup(t)
 	var owner models.User
 	if err := client.db.Where("username_normalized=?", "owner").First(&owner).Error; err != nil {
@@ -46,9 +81,48 @@ func TestPlayerPlaybackCheckHTTPContract(t *testing.T) {
 	var bootstrap struct {
 		Capabilities []string `json:"capabilities"`
 	}
-	if err := json.Unmarshal(envelope.Data, &bootstrap); err != nil || status != 200 || !containsString(bootstrap.Capabilities, "playback_check_v1") {
+	if err := json.Unmarshal(envelope.Data, &bootstrap); err != nil || status != 200 || !containsString(bootstrap.Capabilities, "playback_check_v1") || !containsString(bootstrap.Capabilities, "player_sidecar_subtitles_v1") {
 		t.Fatal("capability missing")
 	}
+	t.Run("live 115 subtitles without rescanning", func(t *testing.T) {
+		url := "/api/v1/player/media-entries/" + uintString(entry.ID) + "/subtitles"
+		if status, _, _ := client.playerRequest(t, http.MethodGet, url, "", nil); status != http.StatusUnauthorized {
+			t.Fatal("anonymous subtitle list")
+		}
+		for _, name := range []string{"Movie.srt", "MOVIE.ASS", "Movie.zh-Hans.forced.idx", "Movie.zh-Hans.forced.sub", "Movie.en.idx", "Movie.4K.srt", "Movie.S01E02.srt", "Movie.nfo", "Movie2.ass"} {
+			driver.files = append(driver.files, cloud.Item{ID: "private-" + name, Name: name, ParentID: "root-1", Size: int64(len(name))})
+		}
+		status, response, headers := client.playerRequest(t, http.MethodGet, url, login.AccessToken, nil)
+		var data struct {
+			Version   int
+			Subtitles []services.PlayerSubtitleTrack
+		}
+		if err := json.Unmarshal(response.Data, &data); err != nil || status != 200 || headers.Get("Cache-Control") != "no-store" || strings.Contains(string(response.Data), "private-") || data.Version != 1 || len(data.Subtitles) != 3 {
+			t.Fatalf("list %d: %s", status, response.Data)
+		}
+		read := func(track string) *httptest.ResponseRecorder {
+			request := httptest.NewRequest(http.MethodGet, url+"/"+track, nil)
+			request.Header.Set("Authorization", "Bearer "+login.AccessToken)
+			w := httptest.NewRecorder()
+			client.router.ServeHTTP(w, request)
+			return w
+		}
+		keys := map[string]string{}
+		for _, track := range data.Subtitles {
+			keys[track.Format] = track.ID
+		}
+		keys["sub"] = keys["idx"]
+		for ext, name := range map[string]string{"srt": "Movie.srt", "ass": "MOVIE.ASS", "idx": "Movie.zh-Hans.forced.idx", "sub": "Movie.zh-Hans.forced.sub"} {
+			w := read(keys[ext] + "." + ext)
+			if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Body.String() != name {
+				t.Fatalf("reading %s: %d %q", ext, w.Code, w.Body.String())
+			}
+		}
+		driver.files[3].ID = "replaced"
+		if read(keys["idx"]+".idx").Code != http.StatusNotFound || read(keys["srt"]+".ass").Code != http.StatusNotFound {
+			t.Fatal("accepted stale pair or mismatched format")
+		}
+	})
 	// The check mode must not turn into a 302 or leak upstream media/location.
 	for _, provider := range []string{models.StorageTypePan115, models.StorageTypeLocal} {
 		var library models.MediaLibrary

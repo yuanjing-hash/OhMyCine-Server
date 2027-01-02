@@ -73,6 +73,8 @@ func New(cfg config.Config, api *handlers.API, auth *services.AuthService, log z
 	playerProtected.GET("/search", api.PlayerSearch)
 	playerProtected.GET("/media-entries/:id/stream", api.PlayerMediaEntryStream)
 	playerProtected.HEAD("/media-entries/:id/stream", api.PlayerMediaEntryStream)
+	playerProtected.GET("/media-entries/:id/subtitles", api.PlayerMediaEntrySubtitles)
+	playerProtected.GET("/media-entries/:id/subtitles/:track", api.PlayerMediaEntrySubtitle)
 	playerProtected.GET("/discovery/media-search", middleware.RequirePermission(authz.PermissionDiscoveryRead), api.DiscoveryMediaSearch)
 	playerProtected.GET("/discovery/details/:provider/:mediaType/:providerID", middleware.RequirePermission(authz.PermissionDiscoveryRead), api.DiscoveryDetail)
 	// Discovery.Image accepts either discovery.read or media_libraries.read;
