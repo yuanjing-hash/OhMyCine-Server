@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -123,7 +124,7 @@ func (a *API) playerCapabilitiesWithServices(actor services.Actor) []string {
 func playerCapabilities(actor services.Actor) []string {
 	capabilities := []string{"server_connection", "playback_history_sync", "media_favorites", "media_collections"}
 	if actor.HasPermission(authz.PermissionMediaLibrariesRead) {
-		capabilities = append(capabilities, "canonical_playback_history_v1", "persistent_category_artwork_v1", "media_overview_v1", "media_catalog", "direct_stream", "playback_check_v1")
+		capabilities = append(capabilities, "canonical_playback_history_v1", "persistent_category_artwork_v1", "media_overview_v1", "media_catalog", "direct_stream", "playback_check_v1", "player_sidecar_subtitles_v1")
 	}
 	if actor.HasPermission(authz.PermissionDiscoveryRead) {
 		capabilities = append(capabilities, "discovery_search", services.MixedDiscoveryCapability)
@@ -423,6 +424,36 @@ func (a *API) PlayerSearch(c *gin.Context) {
 		return
 	}
 	success(c, http.StatusOK, page)
+}
+
+func (a *API) PlayerMediaEntrySubtitles(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	id, ok := a.playerPathID(c, "id")
+	if !ok {
+		return
+	}
+	tracks, err := a.signedProxy.PlayerEntrySubtitles(c.Request.Context(), mustActor(c), id)
+	if err != nil {
+		writeError(c, a.log, err)
+		return
+	}
+	success(c, http.StatusOK, gin.H{"version": 1, "subtitles": tracks})
+}
+
+func (a *API) PlayerMediaEntrySubtitle(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	id, ok := a.playerPathID(c, "id")
+	if !ok {
+		return
+	}
+	body, size, err := a.signedProxy.OpenPlayerEntrySubtitle(c.Request.Context(), mustActor(c), id, c.Param("track"))
+	if err != nil {
+		writeError(c, a.log, err)
+		return
+	}
+	defer body.Close()
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.DataFromReader(http.StatusOK, size, "application/octet-stream", io.LimitReader(body, size), nil)
 }
 
 func (a *API) PlayerMediaEntryStream(c *gin.Context) {

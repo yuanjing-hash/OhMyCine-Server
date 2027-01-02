@@ -511,6 +511,7 @@ Server 运行日志在 stdout 与文件分流前执行同一套结构化脱敏�
 
 ### 10.4 Player 字幕提供器凭据与下载边界
 
+- 115 同目录外挂字幕列表和正文均使用 Player 设备 Bearer。每次请求均按当前账号、媒体库可见性、具体播放版本和云端目录重新匹配。字幕 ID 只用于选择，不能代替授权。Server 通过 115 驱动的 `OpenRead` 按需返回字幕字节，并设置 `no-store`。客户端不能指定路径、云端文件 ID 或上游地址。视频仍沿用原播放通道。
 - OpenSubtitles API Key 模式使用 OpenSubtitles.com REST API；账号密码模式使用固定 HTTPS OpenSubtitles.org 旧 XML-RPC 接口，两种模式互斥。旧接口对现代邮箱账号返回 401 时只允许回退到官方匿名 XML-RPC 会话，并必须向用户显示未认证兼容状态；不得尝试网页抓取、复用第三方应用 API Key 或把 401 伪装成账号登录成功。API Key 或账号密码进入 Player 凭据库，认证/匿名 XML-RPC 会话只缓存于 Rust 进程内，不写入 SQLite 普通设置、日志或导出配置。
 - 射手网和迅雷 CID 增强对本地文件直接计算内容哈希，对远程媒体只在 Rust 中使用当前播放 URL 与 Header 做受限 Range 取样。播放 URL、签名参数、Authorization/Cookie 和数据源 Header 不进入 Vue 结果状态、日志或字幕提供器请求；射手网只接收哈希、安全文件 basename 和语言，迅雷名称接口只接收用户选定的媒体名、文件名或自定义关键词。
 - 远程媒体哈希必须固定为 HTTP(S)，限制 Header 数量与总大小，禁止调用方覆盖 `Range/Host/Content-Length/Connection/Accept-Encoding`，先用单字节 Range 验证总大小，再读取算法要求的精确片段。重定向次数受限，跨源时清空数据源 Header，HTTPS 不得降级到 HTTP，服务端忽略 Range 时直接停止而不是下载完整媒体。

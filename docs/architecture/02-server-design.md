@@ -1464,6 +1464,12 @@ GET    /api/v1/sync/status                   # 同步状态
 WS     /ws/events                            # 实时事件推送
 ```
 
+#### Player 同目录外挂字幕
+
+具备媒体库读取权限的 Player 可从 bootstrap 的 `player_sidecar_subtitles_v1` 能力判断支持情况。播放已选版本时单独调用 `GET /api/v1/player/media-entries/:id/subtitles`。响应采用标准信封，`data.version` 为 1，`data.subtitles` 为数组。每项包含 `id`（64 位小写十六进制）、`title`（文件名）、`format`（不含点的小写扩展名）和可选的 `language`。当前对 115 文件实时列出同目录字幕，按视频名、语言和强制字幕等标签匹配。手工添加后可重新获取，无需全库扫描。其他物理数据源返回空数组。字幕列表独立于视频预检和播放。
+
+选中后请求 `GET /api/v1/player/media-entries/:id/subtitles/:track`，其中 `track` 为字幕 ID、点和格式，例如 `<id>.srt`。成功时直接返回字幕字节。VobSub 配对文件只列出一项 `idx`，用同一 ID 分别请求 `.idx`、`.sub`。单独的文本 `.sub` 可直接选择。普通字幕上限 12 MiB，`.sup`、`.mks` 和 VobSub 配对中的 `.sub` 上限 128 MiB。文件变化后重新请求列表。
+
 #### Player 图片响应契约
 
 | 响应位置 | 图片字段 | 来源与访问路径 |
