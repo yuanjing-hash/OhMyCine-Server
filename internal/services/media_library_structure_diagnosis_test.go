@@ -65,8 +65,15 @@ func TestStructureDiagnosisQueueCoalescesLatestGenerationAndSurvivesRestart(t *t
 		t.Fatal(err)
 	}
 	// A fresh QueueService over the same SQLite database represents process
-	// restart. The coalesced Job must remain claimable with the latest payload.
+	// restart. A pending transfer must not block reading the published catalog.
+	pending := models.CatalogPhysicalWrite{LibraryID: library.ID, OwnerKind: CatalogPhysicalTransfer, OwnerID: "pending-transfer", State: "entered", Revision: 1, EnteredAt: now, UpdatedAt: now}
+	if err := queue.db.Create(&pending).Error; err != nil {
+		t.Fatal(err)
+	}
 	restarted := NewQueueService(queue.db, queue.audit)
+	if dto, err := service.diagnosticsForLibrary(context.Background(), library); err != nil || dto.Status != models.MediaLibraryStructureQueued {
+		t.Fatalf("queued diagnosis=%+v err=%v", dto, err)
+	}
 	claimed, err = restarted.Claim([]string{JobTypeMediaLibraryStructureDiagnosis})
 	if err != nil || claimed == nil {
 		t.Fatalf("restart claim=%+v err=%v", claimed, err)

@@ -20,12 +20,23 @@ import (
 const (
 	VersionV1 = 1
 
-	CapabilityQBittorrentControl = "qbittorrent_control"
-	CapabilityPan115Offline      = "pan115_offline"
-	CapabilityPan115ShareReceive = "pan115_share_receive"
-	CapabilityPan115Read         = "pan115_read"
-	CapabilityPan115Upload       = "pan115_upload"
-	CapabilityRangeExport        = "range_export"
+	CapabilityQBittorrentControl      = "qbittorrent_control"
+	CapabilitySelectiveFilesV1        = "selective_files_v1"
+	CapabilitySelectiveFilesUnionV1   = "selective_files_union_v1"
+	CapabilityCloudOfflineLifecycleV1 = "cloud_offline_lifecycle_v1"
+	CapabilityPan115Offline           = "pan115_offline"
+	CapabilityPan115ShareReceive      = "pan115_share_receive"
+	CapabilityPan115Read              = "pan115_read"
+	CapabilityPan115Upload            = "pan115_upload"
+	CapabilityQuarkReadV2             = "quark_tv_read_v2"
+	CapabilityQuarkUploadV2           = "quark_agent_upload_v2"
+	CapabilityQuarkShareV2            = "quark_share_receive_v2"
+	CapabilityContentDigestV2         = "content_digest_v2"
+	CapabilityRangeExport             = "range_export"
+
+	CapabilityDownloaderCategoryExportV1 = "downloader_category_export_v1"
+	CapabilityOperationStopCASV1         = "operation_stop_cas_v1"
+	CapabilityStorageUploadRetryV1       = "storage_upload_retry_v1"
 
 	OperationPending   = "pending"
 	OperationRunning   = "running"
@@ -62,6 +73,8 @@ const (
 	ErrorPlanConflict          = "node_operation_plan_conflict"
 	ErrorLeaseExpired          = "node_lease_expired"
 	ErrorExportPreparing       = "node_file_export_preparing"
+
+	ErrorCompletionUpgradeRequired = "node_completion_export_upgrade_required"
 )
 
 const MaxWireBodyBytes = 1 << 20
@@ -127,6 +140,15 @@ type LeaseRequest struct {
 	PlanDigest     string    `json:"plan_digest"`
 	LeaseEpoch     uint64    `json:"lease_epoch"`
 	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+}
+
+// OperationStopRequest stops only the exact issued lease. It never adopts a
+// later owner epoch. Older Nodes do not expose this optional control endpoint.
+type OperationStopRequest struct {
+	PlanDigest      string `json:"plan_digest"`
+	LeaseEpoch      uint64 `json:"lease_epoch"`
+	Cancel          bool   `json:"cancel"`
+	SealUploadRetry bool   `json:"seal_upload_retry,omitempty"`
 }
 
 type OperationResponse struct {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/pan115"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/quark"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/nodeprotocol"
 )
 
@@ -67,6 +68,10 @@ func (a *Agent) storageSourceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	serverID := r.Header.Get("X-OhMyCine-Verified-Server-ID")
+	if input.Action == nodeprotocol.StorageSourceActionOfflineStatus || input.Action == nodeprotocol.StorageSourceActionOfflineStop {
+		a.cloudOfflineControl(w, r, serverID, input)
+		return
+	}
 	if receipt, getErr := a.store.ProviderReceipt(r.Context(), serverID, input.RequestID); getErr == nil {
 		if receipt.RequestDigest != digest || receipt.OperationKey != input.OperationKey || receipt.Action != input.Action {
 			writeError(w, http.StatusConflict, nodeprotocol.ErrorPlanConflict, "相同操作编号对应了不同请求")
@@ -121,6 +126,11 @@ func (a *Agent) storageSourceAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "node_persistence_failed", "节点无法保存来源存储操作")
 			return
 		}
+	}
+	if plan.ProviderType == nodeprotocol.StorageProviderQuark {
+		response.CredentialExpiresAt = &grant.ExpiresAt
+		// A renewal must not replace a newer progress or terminal response.
+		_, _ = a.store.db.ExecContext(r.Context(), `UPDATE provider_receipts SET response_json=json_set(response_json,'$.credential_expires_at',?),updated_at=? WHERE paired_server_id=? AND request_id=? AND status<>'completed' AND json_valid(response_json)`, grant.ExpiresAt.UTC().Format(time.RFC3339Nano), a.now(), serverID, input.RequestID)
 	}
 	started := a.startStorageSource(serverID, input, plan, grant, credential)
 	if started && response.Status == nodeprotocol.StorageSourceAccepted {
@@ -198,7 +208,7 @@ func (a *Agent) storageSourceCredential(ctx context.Context, serverID string, in
 		if run.OutputRootID != "" {
 			requiredActions = []string{nodeprotocol.StorageSourceGrantRead}
 		}
-	case nodeprotocol.StorageSourceKindPan115Share, nodeprotocol.StorageSourceKindPan115ShareSelected:
+	case nodeprotocol.StorageSourceKindPan115Share, nodeprotocol.StorageSourceKindPan115ShareSelected, nodeprotocol.StorageSourceKindQuarkShareSelected:
 		if run.OutputRootID == "" {
 			requiredActions = []string{nodeprotocol.StorageSourceGrantShareInspect, nodeprotocol.StorageSourceGrantShareReceive, nodeprotocol.StorageSourceGrantRead}
 		} else {
@@ -206,6 +216,15 @@ func (a *Agent) storageSourceCredential(ctx context.Context, serverID string, in
 		}
 	default:
 		return nodeprotocol.CredentialGrant{}, nodeprotocol.StorageSourceCredential{}, errors.New(nodeprotocol.ErrorCapabilityMissing)
+	}
+	if plan.CloudOfflineLifecycleVersion == 1 {
+		if input.Action == nodeprotocol.StorageSourceActionOfflineStop {
+			requiredActions = []string{nodeprotocol.StorageSourceGrantOfflineStatus, nodeprotocol.StorageSourceGrantOfflineStop}
+		} else if input.Action == nodeprotocol.StorageSourceActionOfflineStatus {
+			requiredActions = []string{nodeprotocol.StorageSourceGrantOfflineStatus}
+		} else {
+			requiredActions = append(requiredActions, nodeprotocol.StorageSourceGrantOfflineStop)
+		}
 	}
 	for _, action := range requiredActions {
 		if !containsAction(grant.AllowedActions, action) {
@@ -217,6 +236,20 @@ func (a *Agent) storageSourceCredential(ctx context.Context, serverID string, in
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&credential); err != nil || nodeprotocol.ValidateStorageSourceCredential(credential, requireURI) != nil {
 		return nodeprotocol.CredentialGrant{}, nodeprotocol.StorageSourceCredential{}, errors.New("node_credential_payload_invalid")
+	}
+	if credential.OfflineRequired != nil {
+		digest, e := credential.OfflineRequired.Digest()
+		if e != nil || plan.CloudOfflineLifecycleVersion != 1 || digest != plan.OfflineRequiredDigest {
+			return nodeprotocol.CredentialGrant{}, nodeprotocol.StorageSourceCredential{}, ErrPlanConflict
+		}
+	}
+	if credential.ProviderType != plan.ProviderType {
+		return nodeprotocol.CredentialGrant{}, nodeprotocol.StorageSourceCredential{}, ErrPlanConflict
+	}
+	if plan.ProviderType == nodeprotocol.StorageProviderQuark {
+		if _, e := validateQuarkGrant(nodeprotocol.StorageCredential{ProviderType: credential.ProviderType, Quark: credential.Quark, RootID: credential.RootID, Cookie: credential.Cookie}); e != nil {
+			return nodeprotocol.CredentialGrant{}, nodeprotocol.StorageSourceCredential{}, e
+		}
 	}
 	if requireURI || strings.TrimSpace(credential.SourceURI) != "" {
 		contentDigest, digestErr := nodeprotocol.StorageSourceContentDigest(plan.SourceKind, credential.SourceURI)
@@ -247,6 +280,17 @@ func (a *Agent) startStorageSource(serverID string, input nodeprotocol.StorageSo
 }
 
 func (a *Agent) runStorageSource(ctx context.Context, serverID string, input nodeprotocol.StorageSourceActionRequest, plan nodeprotocol.StorageSourcePlan, grant nodeprotocol.CredentialGrant, credential nodeprotocol.StorageSourceCredential) {
+	ctx, cancel := a.ownedOperationContext(ctx, serverID, input.OperationKey, input.PlanDigest, grant.ExpiresAt)
+	defer cancel()
+	release, admissionErr := a.acquireOperation(ctx)
+	if admissionErr != nil {
+		return
+	}
+	defer release()
+	if plan.ProviderType == nodeprotocol.StorageProviderQuark {
+		a.runQuarkStorageSource(ctx, serverID, input, plan, grant, credential)
+		return
+	}
 	run, err := a.store.StorageSourceRun(ctx, serverID, input.OperationKey)
 	if err != nil {
 		return
@@ -262,6 +306,15 @@ func (a *Agent) runStorageSource(ctx context.Context, serverID string, input nod
 		_, err := a.store.ActiveOperationPlan(callCtx, serverID, input.OperationKey, input.PlanDigest, a.now())
 		if errors.Is(err, ErrLeaseConflict) {
 			return cloud.Error(cloud.CodeUnavailable, true, errors.New(nodeprotocol.ErrorLeaseExpired))
+		}
+		if err == nil && plan.CloudOfflineLifecycleVersion == 1 {
+			var stop string
+			if e := a.store.db.QueryRowContext(callCtx, `SELECT offline_stop_state FROM storage_source_runs WHERE operation_key=? AND paired_server_id=?`, input.OperationKey, serverID).Scan(&stop); e != nil {
+				return e
+			}
+			if stop != "" && !strings.HasPrefix(stop, "goal:") {
+				return context.Canceled
+			}
 		}
 		return err
 	}
@@ -290,6 +343,34 @@ func (a *Agent) runStorageSource(ctx context.Context, serverID string, input nod
 			if err != nil {
 				return
 			}
+		}
+	} else if plan.CloudOfflineLifecycleVersion == 1 {
+		ready, progressErr := a.progressCloudOffline(ctx, serverID, input, plan, grant, credential, driver, true)
+		if progressErr != nil {
+			a.pauseStorageSource(ctx, serverID, input, response, progressErr)
+			return
+		}
+		run, err = a.store.StorageSourceRun(ctx, serverID, input.OperationKey)
+		if err != nil {
+			return
+		}
+		response = sourceResponse(input, run)
+		if !ready {
+			return
+		}
+		if run.Offline != nil && run.Offline.CompletionMode == "required_files" && !run.Offline.UpstreamStopped {
+			stopInput := input
+			stopInput.Action = nodeprotocol.StorageSourceActionOfflineStop
+			stopInput.KeepMaterialization = true
+			if err := a.stopCloudOffline(ctx, serverID, stopInput, plan, credential, driver); err != nil {
+				a.pauseStorageSource(ctx, serverID, input, response, err)
+				return
+			}
+			run, err = a.store.StorageSourceRun(ctx, serverID, input.OperationKey)
+			if err != nil {
+				return
+			}
+			response = sourceResponse(input, run)
 		}
 	} else if run.ProviderTaskID == "" {
 		providerID, parseErr := offlineSourceTaskID(credential.SourceURI)
@@ -328,7 +409,7 @@ func (a *Agent) runStorageSource(ctx context.Context, serverID string, input nod
 			return
 		}
 	}
-	if plan.SourceKind == nodeprotocol.StorageSourceKindPan115OfflineMagnet && run.OutputRootID == "" {
+	if plan.SourceKind == nodeprotocol.StorageSourceKindPan115OfflineMagnet && plan.CloudOfflineLifecycleVersion == 0 && run.OutputRootID == "" {
 		if err := guard(ctx, nodeprotocol.StorageSourceGrantOfflineStatus); err != nil {
 			a.pauseStorageSource(ctx, serverID, input, response, err)
 			return
@@ -603,6 +684,24 @@ func (a *Agent) enumerateStorageSource(ctx context.Context, serverID string, inp
 	if err := validateStorageSourceRoot(plan, run, root); err != nil {
 		return err
 	}
+	var intended *nativeOfflineLifecycle
+	if plan.CloudOfflineLifecycleVersion == 1 && plan.OfflineRequiredDigest != "" {
+		var e error
+		intended, e = a.readOfflineMaterializationIntent(ctx, serverID, input.OperationKey, plan)
+		if e == nil && intended.Required.RootName != root.Name {
+			return ErrPlanConflict
+		}
+		if e != nil {
+			return e
+		}
+	}
+	var missing map[string]int64
+	if intended != nil {
+		missing = map[string]int64{}
+		for _, file := range intended.Required.Files {
+			missing[file.RelativePath] = file.Size
+		}
+	}
 	hasher := sha256.New()
 	var ordinal, totalBytes int64
 	save := func(entries []cloud.TreeEntry) error {
@@ -612,6 +711,18 @@ func (a *Agent) enumerateStorageSource(ctx context.Context, serverID string, inp
 				continue
 			}
 			relative := normalizedExportPath(strings.TrimPrefix(entry.RelativePath, "/"))
+			if intended != nil {
+				key := relative
+
+				size, wanted := missing[key]
+				if !wanted {
+					continue
+				}
+				if size != entry.Size {
+					return ErrPlanConflict
+				}
+				delete(missing, key)
+			}
 			if relative == "" || entry.ID == "" || entry.Size <= 0 || !validSHA1(entry.SHA1) || totalBytes > int64(^uint64(0)>>1)-entry.Size {
 				return errors.New("node_storage_source_manifest_invalid")
 			}
@@ -623,8 +734,21 @@ func (a *Agent) enumerateStorageSource(ctx context.Context, serverID string, inp
 		}
 		return a.store.SaveStorageSourceFileBatch(ctx, input.OperationKey, files, a.now())
 	}
-	if root.IsDir {
+	if intended != nil && intended.ReadyManifest != nil {
+		var entries []cloud.TreeEntry
+		for _, file := range intended.ReadyManifest.Files {
+			leaf, e := driver.Stat(ctx, file.ProviderItemID)
+			if e != nil || leaf.IsDir || leaf.ID != file.ProviderItemID || leaf.ParentID != file.ProviderParentID || leaf.Size != file.Size {
+				return ErrPlanConflict
+			}
+			entries = append(entries, cloud.TreeEntry{Item: leaf, RelativePath: file.RelativePath})
+		}
+		err = save(entries)
+	} else if root.IsDir {
 		maxEntries := int(^uint(0) >> 1)
+		if intended != nil {
+			maxEntries = 5000
+		}
 		err = driver.StreamTree(ctx, run.OutputRootID, maxEntries, func(batch cloud.TreeBatch) error {
 			if batch.Partial {
 				return errors.New("node_storage_source_manifest_incomplete")
@@ -639,6 +763,9 @@ func (a *Agent) enumerateStorageSource(ctx context.Context, serverID string, inp
 	}
 	if err != nil {
 		return err
+	}
+	if len(missing) > 0 {
+		return errors.New("node_storage_source_manifest_incomplete")
 	}
 	if ordinal == 0 {
 		return errors.New("node_storage_source_manifest_empty")
@@ -1032,7 +1159,7 @@ func manifestHashFile(writer io.Writer, file StorageSourceFile) {
 }
 
 func sourceResponse(input nodeprotocol.StorageSourceActionRequest, run StorageSourceRun) nodeprotocol.StorageSourceActionResponse {
-	return nodeprotocol.StorageSourceActionResponse{RequestID: input.RequestID, OperationKey: input.OperationKey, PlanDigest: input.PlanDigest, Status: run.Status, TotalFiles: run.TotalFiles, DownloadedFiles: run.DownloadedFiles, TotalBytes: run.TotalBytes, DownloadedBytes: run.DownloadedBytes, Progress: sourceProgress(run)}
+	return nodeprotocol.StorageSourceActionResponse{Offline: run.Offline, OfflineStopState: run.OfflineStopState, RequestID: input.RequestID, OperationKey: input.OperationKey, PlanDigest: input.PlanDigest, Status: run.Status, OutputRootID: run.OutputRootID, TotalFiles: run.TotalFiles, DownloadedFiles: run.DownloadedFiles, TotalBytes: run.TotalBytes, DownloadedBytes: run.DownloadedBytes, Progress: sourceProgress(run)}
 }
 
 func sourceProgress(run StorageSourceRun) *float64 {
@@ -1044,8 +1171,15 @@ func sourceProgress(run StorageSourceRun) *float64 {
 }
 
 func (a *Agent) pauseStorageSource(ctx context.Context, serverID string, input nodeprotocol.StorageSourceActionRequest, response nodeprotocol.StorageSourceActionResponse, err error) {
+	if run, e := a.store.StorageSourceRun(ctx, serverID, input.OperationKey); e == nil {
+		response.Offline = run.Offline
+		response.OfflineStopState = run.OfflineStopState
+	}
 	code := storageSourceErrorCode(err)
 	response.ErrorCode = code
+	if response.Offline != nil && response.Offline.TerminalFailure {
+		response.Status = nodeprotocol.StorageSourceFailed
+	}
 	if code == nodeprotocol.ErrorCredentialExpired {
 		response.Status = nodeprotocol.StorageSourceWaitingCredentials
 	}
@@ -1061,13 +1195,17 @@ func storageSourceErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
+	var quarkFailure *quark.Failure
+	if errors.As(err, &quarkFailure) && (quarkFailure.Code == quark.CodePending || quarkFailure.Code == cloud.CodeMutationUnknown) {
+		return "node_source_pending"
+	}
 	if errors.Is(err, ErrLeaseConflict) || strings.Contains(err.Error(), nodeprotocol.ErrorLeaseExpired) {
 		return nodeprotocol.ErrorLeaseExpired
 	}
 	if errors.Is(err, ErrPlanConflict) || strings.Contains(err.Error(), nodeprotocol.ErrorPlanConflict) {
 		return nodeprotocol.ErrorPlanConflict
 	}
-	for _, code := range []string{nodeprotocol.ErrorCredentialExpired, nodeprotocol.ErrorReconciliationNeeded, nodeprotocol.ErrorChecksumMismatch, nodeprotocol.ErrorCapabilityMissing} {
+	for _, code := range []string{"node_source_offline_failed", nodeprotocol.ErrorCredentialExpired, nodeprotocol.ErrorReconciliationNeeded, nodeprotocol.ErrorChecksumMismatch, nodeprotocol.ErrorCapabilityMissing} {
 		if strings.Contains(err.Error(), code) {
 			return code
 		}
@@ -1077,15 +1215,15 @@ func storageSourceErrorCode(err error) string {
 	}
 	code, _ := cloud.ErrorInfo(err)
 	switch code {
-	case cloud.CodeAuthExpired, cloud.CodeCookieInvalid:
+	case cloud.CodeAuthExpired, cloud.CodeCookieInvalid, quark.CodeAuth:
 		return nodeprotocol.ErrorCredentialExpired
 	case cloud.CodeShareExpired:
 		return nodeprotocol.ErrorSourceShareExpired
 	case cloud.CodeSharePassword:
 		return nodeprotocol.ErrorSourceSharePassword
-	case cloud.CodeRateLimited:
+	case cloud.CodeRateLimited, quark.CodeLimited:
 		return nodeprotocol.ErrorSourceRateLimited
-	case cloud.CodeNotFound, cloud.CodeMutationUnknown:
+	case cloud.CodeNotFound, cloud.CodeMutationUnknown, quark.CodePending:
 		return nodeprotocol.ErrorReconciliationNeeded
 	case cloud.CodeOfflineNoQuota:
 		return "node_source_offline_quota_exhausted"
@@ -1111,9 +1249,9 @@ func writeStorageSourceError(w http.ResponseWriter, err error) {
 func storageSourceSafeMessage(code string) string {
 	switch code {
 	case nodeprotocol.ErrorSourceShareExpired:
-		return "115 分享已失效或已被取消"
+		return "分享已失效或已被取消"
 	case nodeprotocol.ErrorSourceSharePassword:
-		return "115 分享提取码有误"
+		return "分享提取码有误"
 	case nodeprotocol.ErrorLeaseExpired:
 		return "任务租约已经过期"
 	case nodeprotocol.ErrorPlanConflict:

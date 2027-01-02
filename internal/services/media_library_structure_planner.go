@@ -840,23 +840,10 @@ func structureSidecarTargetIndexed(source string, index *structureAssociationInd
 	if index == nil {
 		return source, ""
 	}
-	sourceDir := pathpkg.Dir(source)
 	sourceBase := strings.TrimSuffix(pathpkg.Base(source), pathpkg.Ext(source))
 	extension := strings.ToLower(pathpkg.Ext(source))
 	lowerSource := strings.ToLower(sourceBase)
-	videoMatches := index.byDirectoryBase[sourceDir][lowerSource]
-	if len(videoMatches) == 0 {
-		for position := len(lowerSource) - 1; position > 0; position-- {
-			if lowerSource[position] != '.' && lowerSource[position] != '-' {
-				continue
-			}
-			if matches := index.byDirectoryBase[sourceDir][lowerSource[:position]]; len(matches) > 0 {
-				videoMatches = matches
-				break
-			}
-		}
-	}
-	for _, video := range videoMatches {
+	for _, video := range structureSidecarVideoMatches(source, index) {
 		videoSource, videoTarget := video.source, video.target
 		videoBase := strings.TrimSuffix(pathpkg.Base(videoSource), pathpkg.Ext(videoSource))
 		lowerVideo := strings.ToLower(videoBase)
@@ -868,7 +855,7 @@ func structureSidecarTargetIndexed(source string, index *structureAssociationInd
 	}
 	// Generic poster/fanart/NFO files belong to the only work in their current
 	// directory. Preserve their name while moving them beside that work.
-	matchedWork := index.singleWorkByDirectory[sourceDir]
+	matchedWork := index.singleWorkByDirectory[pathpkg.Dir(source)]
 	if matchedWork == "" {
 		return source, ""
 	}
@@ -884,6 +871,22 @@ func structureSidecarTargetIndexed(source string, index *structureAssociationInd
 		return source, ""
 	}
 	return pathpkg.Join(workRoot, pathpkg.Base(source)), matchedWork
+}
+
+func structureSidecarVideoMatches(source string, index *structureAssociationIndex) []structureVideoAssociation {
+	byBase := index.byDirectoryBase[pathpkg.Dir(source)]
+	base := strings.ToLower(strings.TrimSuffix(pathpkg.Base(source), pathpkg.Ext(source)))
+	if matches := byBase[base]; len(matches) > 0 {
+		return matches
+	}
+	for position := len(base) - 1; position > 0; position-- {
+		if base[position] == '.' || base[position] == '-' {
+			if matches := byBase[base[:position]]; len(matches) > 0 {
+				return matches
+			}
+		}
+	}
+	return nil
 }
 
 func safeStructurePath(value string) string {

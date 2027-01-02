@@ -83,6 +83,8 @@ Server 的角色只提供权限模板；用户有效权限由角色允许、用�
 
 保存名单在事务内重新授权，保护 Owner、禁止自改授权，使用 `authz_version` 检测并发修改并记录审计。非 Owner 管理员只能扩大到自己有权授予的范围，包括将来新建资源；已经更宽的用户可以被收紧。策略改变从下一次请求生效，长连接也重新校验版本；旧搜索令牌、图片/播放入口与缓存命中均不得绕过当前权限。
 
+下载创建使用 `GET /api/v1/downloaders/options` 获取启用且通过 `downloads.create` 精确下载器授权的安全选项，按既有优先顺序返回；它不要求 `downloaders.read`，也不返回连接地址、凭据配置、网盘目录、节点身份或健康信息。精确资源允许与全局拒绝继续遵守既有规则；预览、最终提交与显式重试各自重新授权。管理配置列表仍要求独立的 `downloaders.read`。
+
 已提交的下载与入库继续执行冻结计划。新提交、手动重试和后续订阅运行重新检查当前资源权限；历史可保留阶段摘要，但隐藏已禁止资源的标识和内容。机器签名 STRM 使用既有独立协议，Player 的独立直连数据源仍由其自身授权管理。部署与接口说明见 [用户资源权限](../deployment/user-resource-access.md)。
 
 Player device token 继承签发用户的当前授权。`/api/v1/player/bootstrap` 动态投影目录浏览、发现搜索、创建入库、订阅等 capability；Player 缓存的 capability 仅用于交互提示，Server 每次 mutation 仍重新授权。Acquisition、SSE 和错误 DTO 不返回站点凭据、claim 内部值、torrent URL、上游正文、本地绝对路径、provider 文件身份或临时播放地址。
@@ -106,7 +108,13 @@ Server 同源 Web 管理端使用用户名密码登录，建立可撤销的服�
 
 所有 Cookie 认证的状态变更请求还必须校验 session-bound `X-CSRF-Token`、浏览器同源信息和 `application/json`。浏览器的 `Sec-Fetch-Site: same-origin` 自动建立同源证据，兼容 HTTPS 反代终止 TLS 与后端 Host 改写；`cross-site` 始终拒绝，`same-site` 不整体信任兄弟子域。缺少同源 Fetch Metadata 时，严格解析 `Origin`（缺省时允许 `Referer` fallback），与实际请求 `Host` 的完整主机和端口比较，或匹配显式配置来源；缺失、`null`、畸形和重复来源均不因此获准。实时通知 WebSocket 升级复用同一规则并要求有效 Cookie 会话，不因 GET 而跳过来源检查。反代应保留浏览器来源头及原始 Host，不通过 `Forwarded`/`X-Forwarded-*` 自动扩展信任。CSRF token 只保存在前端内存，不进入 URL、日志或持久化存储。
 
-持久化任务队列的 worker payload/checkpoint 属于私有执行状态，不进入 REST、WebSocket、日志或审计。写入前限制为 64 KiB JSON 对象，并递归拒绝 Authorization、Cookie、password、secret、token、passkey、credential、签名 URL 与本地/绝对路径形态的字段。租约只持久化随机 token 的 SHA-256；所有 heartbeat、checkpoint 和完成操作都必须持有当前未过期 token。运行中暂停/取消先在短事务内持久化中断意图，事务提交后才通知 worker，且在 worker确认或租约过期前继续占用并发槽，避免非协作 worker 造成超卖。下载流水线取消必须二次确认并先调用 provider `Cancel(taskID, false)` 删除任务、保留文件；成功或明确 task-not-found 后才把 DownloadTask 与相关 Job 标记为 cancelled 并释放 Follow claim。终态删除默认也使用 `delete_data=false`，只有用户显式勾选完全删除才传 `true` 删除源/临时文件。provider 不可用、返回不确定错误或 ProviderTaskID 已存在但 Downloader 配置缺失时，必须保留本地记录；Submit 在取消后返回的迟到 provider ID 必须先持久化再用独立有界上下文清理，失败留下可诊断重试事实，不得仅为清空界面而伪造成功。
+持久化任务队列的 worker payload/checkpoint 属于私有执行状态，不进入 REST、WebSocket、日志或审计。写入前限制为 64 KiB JSON 对象，并递归拒绝 Authorization、Cookie、password、secret、token、passkey、credential、签名 URL 与本地/绝对路径形态的字段。租约只持久化随机 token 的 SHA-256。所有 heartbeat、checkpoint 和完成操作都必须持有当前未过期 token。运行中暂停/取消先在短事务内持久化中断意图，事务提交后才通知 worker，且在 worker 确认或租约过期前继续占用并发槽，避免非协作 worker 造成超卖。
+
+已确认 provider 任务身份的流水线取消须经二次确认，先调用原 provider 的 `Cancel(taskID, false)` 删除任务并保留文件。成功或明确 task-not-found 后才把 DownloadTask 与相关 Job 标记为 cancelled 并释放 Follow claim。provider 不可用、结果仍不确定或原 Downloader 配置缺失时保留本地记录和可重试事实。终态删除默认使用 `delete_data=false`。`delete_data=true` 仅在用户显式勾选完全删除、已确认原任务身份并通过既有源/临时文件所有权校验后执行。
+
+Submit 已进入而原 provider 身份尚待核对时，取消接受持久控制意图。私有原 Job payload 中的意图绑定原 DownloadTask、owner 和 Job，DownloadTask 即刻进入 cancelled 历史并停止后续识别、整理与入库，公开摘要以 `control_pending` 表明云端仍在收尾。移除记录通过现有 `HistoryClearedAt` 隐藏 DownloadTask 与原 Job，后台继续保留加密来源、原操作收据及未结算的资源和剧集占用。未知所有权期间的删除数据请求仍需等待确认。
+
+原 Submit 保有物理租约直到返回，迟到的 provider ID 先持久化，再以独立有界上下文执行 `Cancel(false)`。重启后沿原 operation scope、账号、资源摘要和冻结目录，通过可选通用 `SubmissionReconciler` 读取原收据。该只读能力仅核对原操作，确认身份后复用已知 ID 的取消流程。清理失败或证据不足保持每分钟有界等待，保留原占用，结算后释放 Follow claim。最终租约提交重新读取持久意图，延迟事件、列表和仪表盘聚合均遵守隐藏标记。
 
 115 分享链接与提取码具有访问凭据属性，只能进入按 DownloadTask purpose/AAD 隔离的 AES-256-GCM source envelope；`provider_item` 是 Server 内部来源，HTTP 客户端不得提交。分享明文、密文、provider item/directory ID、Cookie、完整 provider 路径和原始上游响应不得进入 Job payload/checkpoint、REST DTO、WebSocket、审计、运行日志或导出。分享与手工转存接管目录必须由绑定 actor、Connection、Storage、Storage 根、用途和过期时间的短期令牌选择，并在保存、提交、sweep、worker 与删除前重新验证 ancestry；下载目录不能与最终媒体库根或同 Connection 其它启用监听目录重叠。生活事件只用于唤醒受限的权威目录枚举，不能直接证明某个文件已经完整落盘。普通取消只删除 provider 任务并保留内容；只有显式完全删除且重新证明 OMC-owned `omc-*`/adopted item 边界后，才能回收对应 provider 子树。
 
@@ -131,6 +139,8 @@ device token 只允许进入 `/api/v1/player/*` 的独立 Bearer 路由组，不
 Server 媒体目录的图片使用同一 device Bearer：`GET /api/v1/player/discovery/images/:provider/:token` 对 `media_libraries.read` 或 `discovery.read` 开放，服务层继续验证 TMDB/Douban 图片身份；`GET /api/v1/player/artwork/:opaque` 只对 `media_libraries.read` 开放。插件图片使用 Host 注册的短期 opaque 引用，注册和获取时都重检插件启用状态、package generation、连接与已批准网络域名；Host 校验公共 DNS/拨号 IP 和每次跳转，禁用环境代理，图片响应限制 MIME、签名和 5 MiB，图片 opaque 引用不能通过通用在线播放资产路由绕开这些检查。不得将插件上游 URL、鉴权 Header、Cookie、查询令牌或错误正文返回给 Player 或写入日志。
 
 Player 115 直连播放仍按 entry/version ID 请求 Server；Server 在每次 GET/HEAD 中重新校验媒体库权限和 active managed artifact 后才返回短期 302。Windows/Android 的 loopback 播放桥仅向 Server origin 发送 device Bearer，跨 origin 重定向必须删除 Authorization、Cookie 和 provider-private Header，禁止将 device token 转发给 115/CDN。播放 URL、Header、signed STRM URL 和上游临时地址只存在于瞬时原生播放边界，不进入路由、配置、播放历史、日志或诊断。
+
+115 签发地址时可能附带可选的下载 Cookie。仅在播放直链缓存未命中且响应附带该 Cookie 时，Server 使用播放端的 User-Agent 向同一地址发起不含凭据的单字节请求（`Range: bytes=0-0`）。收到 206、范围和已知文件大小相符且读到首字节后，允许客户端直接跳转。需要 Cookie 才能访问的地址仍不签发给客户端。普通直链无需探测，Server 内部下载沿用下载凭据。播放接口遇到 502 时只记录请求 ID、失败阶段和错误码。
 
 Player 媒体变更使用同一 `/api/v1/player/*` Bearer 边界上的 12 秒有界长轮询，不使用 query token、Cookie、WebSocket subprotocol 或管理端 Job WebSocket。每次 poll 都重新认证设备/用户并按当前媒体库权限过滤；cursor 只是可持久化的断线恢复提示，不授予访问权。事件只包含逻辑媒体库 ID、content revision、受控 kind、时间和新 cursor；禁止包含绝对路径、115/provider ID、Emby/Jellyfin upstream ID/API Key、signed STRM、临时 URL 或原始错误。ready outbox 有界保留，过期 cursor 返回 `resync_required`，不为离线设备创建无界逐设备队列。
 
@@ -167,6 +177,7 @@ MediaLibrary 使用独立的 `media_libraries.read/create/update/delete/scan` �
 - 首次 owner 不能删除、停用或失去系统管理能力；所有权转移必须是未来独立流程。
 - 系统始终保留至少一个 active `system.admin` 有效用户。
 - 首版禁止用户停用、删除或通过角色变更降权自己。
+- 删除账户时，Server 在同一事务内清除登录及设备凭据、授权、订阅、个人计划和私有数据，并保留已停用的匿名用户编号供任务历史引用。普通账号查询、认证和管理操作排除已删除账户。同名新账号使用全新编号，不能继承原账号权限。删除账户不调用下载器或存储端删除文件。
 - 非系统管理员只能授予自己已经拥有的权限，不能通过角色创建/编辑/分配完成权限提升。
 - 系统角色不能删除；角色权限、用户角色和审计写入同一事务。
 
@@ -461,7 +472,7 @@ HMAC-SHA256(secret, method + path + exp + user_or_library_scope)
 - Emby 登录、系统信息、媒体库、搜索、详情、标记已观看、PlaybackInfo 和播放进度 JSON 请求统一走 Tauri Rust 受控客户端；只允许 GET/POST、HTTP(S) Base URL 和根路径，15 秒超时、禁用自动重定向、限制查询/请求体，并对声明长度与实际流式读取同时执行 4 MiB 响应上限。浏览器开发 fallback 也必须使用 `redirect: 'error'`、AbortController 和流式大小限制，不得退回无边界 `ofetch`。
 - 禁止访问 `file://`、`gopher://`、`ftp://` 等非预期协议
 
-115 跨数据源物化使用专用 `ReadDriver`，不是通用 URL 下载器。115 adapter 用稳定 file ID 在单次内存调用中取得临时地址，Cookie、Authorization、pickcode、SDK acquisition headers 和临时 URL 不得离开 adapter，也不得进入 Job/checkpoint、数据库、WebSocket、日志或审计。初始地址及每次跳转都必须重新验证为公网 HTTPS/443，拒绝 userinfo、fragment、HTTP 降级以及 loopback/private/link-local/multicast/unspecified 地址；连接前再次解析并只拨号到本次复验的公网 IP，防止 DNS rebinding。跳转最多三次，每一跳只保留 `User-Agent`、`Range`、`Accept-Encoding`，其它 Header 全部清除。
+115 跨数据源物化使用专用 `ReadDriver`，不是通用 URL 下载器。115 adapter 用稳定 file ID 在单次内存调用中取得临时地址，将账号/API Cookie 与本次 downurl 响应签发的下载专用 Cookie 分开；后者仅在实际 CDN 读取的瞬时内存中使用。账号 Cookie、Authorization、pickcode、SDK acquisition headers 和临时 URL 不进入读取结果、Job/checkpoint、数据库、WebSocket、日志或审计。初始地址及每次跳转都必须重新验证为公网 HTTPS/443，拒绝 userinfo、fragment、HTTP 降级以及 loopback/private/link-local/multicast/unspecified 地址；连接前再次解析并只拨号到本次复验的公网 IP。跳转最多三次，保留 `User-Agent`、`Range`、`Accept-Encoding`；下载专用 Cookie 只在相同 scheme、主机和有效端口内保留，跨 origin 后清除。普通 UA-only 302 保持原行为；实际需要额外 Cookie 的链接仍由现有逐链接能力判断处理，不能把账号 Cookie 透传或改为全局视频中转。
 
 跨源文件只写入统一暂存根下 `.omc-cross-source/<transfer UUID>/` 的任务私有 `.partial`。断点续传只有在 `206 Content-Range` 起点与 checkpoint 完全一致时才能追加；服务端忽略 Range 时关闭响应并从零重启，矛盾响应直接失败。完整文件必须再次核对 provider package-root ancestry、稳定 file ID、parent、size 和 SHA1，写盘后 flush、校验完整 size/SHA1，再原子改名，半成品不能进入识别或目标库。取消只删除该任务根中的 `.partial`，保留已完成文件供安全重试或人工修正；目标对账成功后才能删除该 UUID 根，清理不得从全局暂存根递归，也不得跟随 symlink、Junction 或其它 Reparse Point。
 
@@ -500,6 +511,7 @@ Server 运行日志在 stdout 与文件分流前执行同一套结构化脱敏�
 
 ### 10.4 Player 字幕提供器凭据与下载边界
 
+- 115 同目录外挂字幕列表和正文均使用 Player 设备 Bearer。每次请求均按当前账号、媒体库可见性、具体播放版本和云端目录重新匹配。字幕 ID 只用于选择，不能代替授权。Server 通过 115 驱动的 `OpenRead` 按需返回字幕字节，并设置 `no-store`。客户端不能指定路径、云端文件 ID 或上游地址。视频仍沿用原播放通道。
 - OpenSubtitles API Key 模式使用 OpenSubtitles.com REST API；账号密码模式使用固定 HTTPS OpenSubtitles.org 旧 XML-RPC 接口，两种模式互斥。旧接口对现代邮箱账号返回 401 时只允许回退到官方匿名 XML-RPC 会话，并必须向用户显示未认证兼容状态；不得尝试网页抓取、复用第三方应用 API Key 或把 401 伪装成账号登录成功。API Key 或账号密码进入 Player 凭据库，认证/匿名 XML-RPC 会话只缓存于 Rust 进程内，不写入 SQLite 普通设置、日志或导出配置。
 - 射手网和迅雷 CID 增强对本地文件直接计算内容哈希，对远程媒体只在 Rust 中使用当前播放 URL 与 Header 做受限 Range 取样。播放 URL、签名参数、Authorization/Cookie 和数据源 Header 不进入 Vue 结果状态、日志或字幕提供器请求；射手网只接收哈希、安全文件 basename 和语言，迅雷名称接口只接收用户选定的媒体名、文件名或自定义关键词。
 - 远程媒体哈希必须固定为 HTTP(S)，限制 Header 数量与总大小，禁止调用方覆盖 `Range/Host/Content-Length/Connection/Accept-Encoding`，先用单字节 Range 验证总大小，再读取算法要求的精确片段。重定向次数受限，跨源时清空数据源 Header，HTTPS 不得降级到 HTTP，服务端忽略 Range 时直接停止而不是下载完整媒体。
@@ -536,6 +548,15 @@ Server 运行日志在 stdout 与文件分流前执行同一套结构化脱敏�
 - helper 计划只位于 `<runtime>/updates`，目标只能是当前 Server 可执行文件。替换前保存唯一旧二进制备份；新进程必须通过本机 health 检查，否则终止新进程、恢复备份并重启旧版本。数据库、配置、credential key、插件、缓存、日志、媒体路径及 runtime 其它文件永远不能成为更新目标或清理范围。
 - 四个更新 API 必须同时经过登录会话、CSRF、`system.admin` route middleware 和 service policy；检查/安装单飞，通道 revision 使用 CAS。审计和运行日志只记录 actor、通道、版本、阶段、结果和稳定错误码，不返回或记录本地绝对路径、下载 URL、GitHub 正文、环境变量或 helper 私有计划。
 - `OMC_UPDATE_MODE=managed`、容器、不支持的平台和不可安全替换的安装只报告 deployment-managed 并禁用安装；Server 不调用 Docker、systemd、包管理器或 Git。当前 SHA-256 清单与归档来自同一 Release，不是独立签名根；未来可增加签名清单，但不能降低现有固定来源、资产契约和哈希校验。
+
+### 10.8 原生夸克对象传输与受控 DNS
+
+- 原生夸克上传及 TV 原文件读回共用 `pkg/netresolve` 的受控解析核心；插件 Host 保留自己的权限检查、默认安装与错误码适配。夸克元数据 API 的客户端保持独立，不把插件 Host 引入云盘驱动。
+- 只在系统 DNS 返回已知的 `198.18.0.0/15` 或 `fdfe:dcba:9876::/64` 合成地址且没有混入未知不安全地址时，使用固定的 `https://dns.alidns.com/dns-query` 重新解析。只连接固定 DNS bootstrap `223.5.5.5`／`223.6.6.6`，保留正常 CA/SNI 校验，禁用代理、跳转和凭据。DNS 请求只包含域名，不包含临时链接、路径、文件内容或账号 Header。
+- 完整 A/AAAA 解析限制为 3 秒，响应 16 KiB、64 条记录、8 层 CNAME；正向缓存最多 256 个名称、60 秒，并重检当前系统答案。实际对象连接只拨号到本次核验通过的公网非合成 IP，仍使用原 URL 域名进行 TLS 校验。
+- 未知私网、无效或带 zone 的答案、私网／合成 IP 字面量及异常替代答案必须拒绝。夸克在替代解析前和实际拨号前均保留自身更严格的公网判断，不能丢弃一个不安全答案后直接连接剩余 Fake-IP。
+- 保留既有 HTTP／HTTPS 对象链接支持；解析修复不改写提供方 URL、不注入环境代理、不关闭证书校验，也不改变重定向和对象 Header 限制。显式注入的底层解析器不自动获得额外网络回退。
+- 上传 `Do` 后的 DNS、地址策略、连接、TLS 或超时错误只保存有限诊断分类；它们仍是结果未确认，不能据此重放原 PUT、重置收据或自动创建另一验证文件。实际账号的上传、独立 TV 读回和精确清理验收与离线测试、公共 DNS 探测分别记录。
 
 ## 11. 插件与 Hub 安全
 
@@ -674,6 +695,8 @@ ports:
 
 审计日志不记录敏感字段原文。
 
+运行过程日志与审计独立。任务/追更的 scoped 查询从数据库绑定真实 owner、Job、run、attempt 和当前资源权限，不把任务 ID 当成读取令牌，也不提升为全局 `logs.read`。返回文本前检查库、站点和下载器授权，撤销资源时隐藏整条关联描述、样例及跳转。仅可信 Host helper 可以产生版本化业务事件；插件不能伪造业务身份。文件展示只允许配置名称和已经受控根验证的相对位置，禁止私有根、provider ID/路径、分享凭据、URL 和原始响应；JSONL/stdout/查询/导出共享脱敏。资源引用必须完整穿过字段、数组和字节压缩边界；引用不完整时，不能留下描述却失去撤权依据。全局日志的独立管理读权限也不覆盖当前资源限制，Query/Facets/Export 共用整行资源投影；无法证明关联的受保护旧文本对受限用户保守隐藏。普通用户无需连接管理权限即可看其真实任务路线的安全显示信息，但不能获得连接/Storage 管理身份或查看无关联资源。
+
 ## 16. 安全默认值
 
 | 项目 | 默认值 |
@@ -744,3 +767,7 @@ ports:
 ## 原生在线离线传输边界
 
 原生私有计划每次要求当前设备 read + download 和插件当前下载授权。敏感 Header 留在 Host，短期 CDN URL/密钥只在 no-store 原生响应内使用，禁止写日志和任务持久状态；OfflineOnly 引用不能从普通播放网关重放。重定向按 scheme/host/port 判断 origin，跨 origin 去掉认证 Header；所有子资产保持 owner/package/generation 和网络校验。详见 [插件原生离线下载](28-plugin-native-offline.md)。
+
+## 离线失败历史与单次确认边界
+
+离线策略只消费工厂确认的账号 namespace 与实际操作能力；厂商凭据解析及既有 UID/profile 一致性校验留在 downloader/account resolver。历史按原 owner、账号、规范资源与 required scope 隔离，不能用标题、共享显示名或单个 downloader ID 代替账号。原始来源继续加密，HTTP 错误只 allowlist 固定 warning 字段。确认 token 保存随机摘要、授权版本、opaque 入口/选集/目标/路线及失败版本绑定，接受回执只读重放不恢复消费 claim，不绕过未知原写入或扩大 Node grant。超时/required-goal 均保留云文件和原 stop receipt；未证实的 extras 不能被整包清理。详见 [离线获取安全合同](../api/offline-acquisition.md)。

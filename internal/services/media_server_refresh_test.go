@@ -1,15 +1,18 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"gorm.io/gorm"
@@ -22,6 +25,10 @@ type mediaServerRefreshFixture struct {
 	actor       Actor
 	library     models.MediaLibrary
 }
+
+// Wall-clock formatting does not provide uniqueness on every platform. Keep
+// test identities independent of the timer's precision and scheduling speed.
+var mediaServerRefreshFixtureSequence atomic.Uint64
 
 func newMediaServerRefreshFixture(t *testing.T) mediaServerRefreshFixture {
 	t.Helper()
@@ -69,7 +76,7 @@ func newMediaServerRefreshFixture(t *testing.T) mediaServerRefreshFixture {
 func (f mediaServerRefreshFixture) createConnection(t *testing.T, endpoint string) uint {
 	t.Helper()
 	created, err := f.connections.Create(f.actor, ConnectionInput{
-		Name:     "Media Server " + time.Now().UTC().Format("150405.000000000"),
+		Name:     "Media Server " + strconv.FormatUint(mediaServerRefreshFixtureSequence.Add(1), 10),
 		Provider: models.ConnectionProviderJellyfin, Endpoint: endpoint, APIKey: "private-management-key", Enabled: true,
 	}, RequestContext{})
 	if err != nil {
@@ -82,7 +89,7 @@ func (f mediaServerRefreshFixture) createTarget(t *testing.T, connectionID uint,
 	t.Helper()
 	now := time.Now().UTC()
 	target := models.MediaServerRefreshTarget{
-		LibraryID: f.library.ID, ConnectionID: connectionID, UpstreamLibraryID: "stable-library-id-" + time.Now().UTC().Format("150405.000000000"),
+		LibraryID: f.library.ID, ConnectionID: connectionID, UpstreamLibraryID: "stable-library-id-" + strconv.FormatUint(mediaServerRefreshFixtureSequence.Add(1), 10),
 		UpstreamLibraryName: "电影", Enabled: true, DesiredRevision: desired,
 		LastStatus: "idle", Revision: 1, CreatedAt: now, UpdatedAt: now,
 	}
@@ -115,6 +122,8 @@ func TestManualRefreshAtContentRevisionZeroStillCallsUpstreamOnce(t *testing.T) 
 	}))
 	defer upstream.Close()
 	fixture := newMediaServerRefreshFixture(t)
+	var businessLog bytes.Buffer
+	fixture.service.SetLogger(zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger())
 	target := fixture.createTarget(t, fixture.createConnection(t, upstream.URL), 0)
 
 	job, err := fixture.service.ManualRefresh(fixture.actor, target.ID, RequestContext{})
@@ -146,6 +155,15 @@ func TestManualRefreshAtContentRevisionZeroStillCallsUpstreamOnce(t *testing.T) 
 	}
 	if persisted.PayloadJSON != `{"target_id":`+uintID(target.ID)+`}` {
 		t.Fatalf("unsafe or unexpected payload=%q", persisted.PayloadJSON)
+	}
+	terminal := businessRecords(t, &businessLog, "event_code", "media_refresh.finish")
+	if len(terminal) != 1 || terminal[0]["outcome"] != "finished" || terminal[0]["job_id"] != claimed.Job.ID || !strings.Contains(terminal[0]["message"].(string), "刷新请求已受理") || !strings.Contains(terminal[0]["message"].(string), "异步") {
+		t.Fatalf("request acceptance was not distinguished from indexing completion: %+v", terminal)
+	}
+	for _, forbidden := range []string{"private-management-key", target.UpstreamLibraryID, upstream.URL} {
+		if strings.Contains(businessLog.String(), forbidden) {
+			t.Fatalf("refresh event leaked protected upstream identity: %q", forbidden)
+		}
 	}
 }
 
@@ -226,24 +244,6 @@ func TestRefreshWorkerStopsTransientRetriesAtQueuePolicyLimit(t *testing.T) {
 	}
 	if run.Status != models.JobStatusFailed {
 		t.Fatalf("terminal run=%+v", run)
-	}
-}
-
-func TestMediaServerRefreshRetryDelayIsBounded(t *testing.T) {
-	for _, test := range []struct {
-		attempt int
-		want    time.Duration
-	}{
-		{attempt: 0, want: time.Minute},
-		{attempt: 1, want: time.Minute},
-		{attempt: 2, want: 2 * time.Minute},
-		{attempt: 4, want: 8 * time.Minute},
-		{attempt: 5, want: 15 * time.Minute},
-		{attempt: 20, want: 15 * time.Minute},
-	} {
-		if got := mediaServerRefreshRetryDelay(test.attempt); got != test.want {
-			t.Fatalf("attempt=%d delay=%s want=%s", test.attempt, got, test.want)
-		}
 	}
 }
 

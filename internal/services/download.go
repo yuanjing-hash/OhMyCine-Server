@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/quark"
 	"net/url"
 	"os"
 	"path"
@@ -29,6 +30,7 @@ import (
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/tmdb"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/nodeprotocol"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/resourcecontent"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -114,6 +116,7 @@ func NewDownloadService(db *gorm.DB, audit *AuditService, credentials *credentia
 	service := &DownloadService{db: db, audit: audit, credentials: credentials, downloader: downloader, settings: settings, queue: queue, log: log, providerEvents: newProviderEventWakeHub()}
 	queue.SetInterruptAcknowledged(service.finalizeInterrupt)
 	queue.SetRetryAccepted(service.acceptRetry)
+	queue.SetRetryReplacement(service.replaceRejectedOfflineRetry)
 	return service
 }
 
@@ -125,6 +128,16 @@ func NewDownloadService(db *gorm.DB, audit *AuditService, credentials *credentia
 func (s *DownloadService) acceptRetry(tx *gorm.DB, job models.Job, now time.Time) error {
 	if job.JobType != "download" {
 		return nil
+	}
+	var original models.DownloadTask
+	if err := tx.First(&original, "job_id = ?", job.ID).Error; err != nil {
+		return err
+	}
+	if original.LastErrorCode == CodeOfflineDeadlineExceeded {
+		return appError(CodeQueueStateConflict, "原离线任务已超时，请通过重新选择资源确认本次下载", nil)
+	}
+	if original.OfflineSettledAt != nil && original.OfflineReadyAt == nil {
+		return appError(CodeQueueStateConflict, "原云端获取已结束，请重新选择资源后提交", nil)
 	}
 	result := tx.Model(&models.DownloadTask{}).Where("job_id = ?", job.ID).Updates(map[string]any{
 		"last_error_code":    "",
@@ -169,19 +182,48 @@ func (s *DownloadService) SetSeedingSettings(settings *SeedingSettingsService) {
 func (s *DownloadService) ProviderEventsChanged(_ context.Context, connectionID uint, events []models.ProviderEvent) error {
 	if connectionID != 0 && len(events) > 0 && s.providerEvents != nil {
 		s.providerEvents.publish(connectionID)
+		if s.db == nil || s.queue == nil {
+			return nil
+		}
+		now := s.queue.clock.Now()
+		var ids []string
+		if err := s.db.Table("download_tasks AS t").Select("t.job_id").Joins("JOIN storages AS st ON st.id = t.staging_storage_id").Joins("JOIN jobs AS j ON j.id = t.job_id").Where("st.connection_id = ? AND t.provider_task_id <> '' AND t.phase NOT IN (?,?) AND j.status = ? AND j.last_error_code = ''", connectionID, models.DownloadTaskStatusCancelled, models.DownloadTaskStatusCompleted, models.JobStatusRetryWait).Order("j.next_attempt_at,t.id").Limit(500).Pluck("t.job_id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			if err := s.db.Model(&models.Job{}).Where("id IN ? AND status = ? AND last_error_code = ''", ids, models.JobStatusRetryWait).Updates(map[string]any{"status": models.JobStatusQueued, "next_attempt_at": nil, "updated_at": now, "revision": gorm.Expr("revision+1")}).Error; err != nil {
+				return err
+			}
+			s.queue.wake()
+		}
 	}
 	return nil
 }
 
 type DownloadSourceInput struct {
-	ShareSelection *cloud.ShareSelection
-	Kind           string
-	URL            string
-	Torrent        []byte
-	Filename       string
+	// Derived only from verified complete content facts at an internal handoff.
+	// This goal is observation authority; it never changes ContentSelection.
+	offlineRequired *downloadpkg.OfflineRequiredPlan
+	// Admission-only authority minted by verified content selection. It cannot
+	// be deserialized from HTTP or reconstructed from a stored source string.
+	selectionOrigin  *selectedSourceOrigin
+	AllFilesVerified bool                       `json:"-"`
+	ContentSelection *resourcecontent.Selection `json:"-"`
+	ShareSelection   *cloud.ShareSelection
+	Kind             string
+	URL              string
+	Torrent          []byte
+	Filename         string
 }
 
 type SubmitDownloadInput struct {
+	// Only a successful read made by this request may be reused by selected
+	// share children. Public handlers never deserialize inspection evidence.
+	shareValidation             *siteShareValidationEntry
+	offlineIntakeDigest         string
+	OfflineFailureOverrideToken string
+	// Internal replacement acquisition: never recycle a conflicting old version.
+	PreserveExistingVersions bool
 	// SourceSiteID is set only by SiteService after validating its actor-bound claim.
 	// Public download handlers never deserialize provenance from the client.
 	SourceSiteID          uint
@@ -205,25 +247,30 @@ type SubmitDownloadInput struct {
 	// orchestrators. It runs after the download Job has acquired SQLite's write
 	// transaction and immediately before the DownloadTask is inserted.
 	BeforePersist func(*gorm.DB) error
+	// AfterPersist binds an internal observation claim in the same transaction.
+	// It may only write database records and is never part of public input.
+	AfterPersist func(*gorm.DB, models.DownloadTask) error
 }
 
 const maxBatchDownloadSources = 50
 
 type SubmitDownloadBatchInput struct {
-	DownloaderID   string
-	MediaLibraryID *uint
-	ProfileID      uint
-	DisplayName    string
-	Priority       int
-	SourceKind     string
-	Sources        []string
+	OfflineFailureOverrides []OfflineFailureOverride
+	DownloaderID            string
+	MediaLibraryID          *uint
+	ProfileID               uint
+	DisplayName             string
+	Priority                int
+	SourceKind              string
+	Sources                 []string
 }
 
 type SubmitDownloadBatchItem struct {
-	Index     int                  `json:"index"`
-	Task      *DownloadTaskSummary `json:"task,omitempty"`
-	ErrorCode string               `json:"error_code,omitempty"`
-	Message   string               `json:"message,omitempty"`
+	OfflineFailureWarning *OfflineFailureWarning `json:"offline_failure_warning,omitempty"`
+	Index                 int                    `json:"index"`
+	Task                  *DownloadTaskSummary   `json:"task,omitempty"`
+	ErrorCode             string                 `json:"error_code,omitempty"`
+	Message               string                 `json:"message,omitempty"`
 }
 
 type SubmitDownloadBatchResult struct {
@@ -237,11 +284,18 @@ type SubmitDownloadBatchResult struct {
 // download. Partial success is explicit and indexed; source URLs are never
 // echoed back because they may contain private tracker or share material.
 func (s *DownloadService) SubmitBatch(ctx context.Context, actor Actor, input SubmitDownloadBatchInput, request RequestContext) (SubmitDownloadBatchResult, error) {
-	if input.SourceKind != downloadpkg.SourceURL && input.SourceKind != downloadpkg.SourcePan115Share {
+	if input.SourceKind != downloadpkg.SourceURL && !isCloudShareSource(input.SourceKind) {
 		return SubmitDownloadBatchResult{}, appError(CodeDownloadSourceInvalid, "批量下载仅支持链接或 115 分享来源", nil)
 	}
 	if len(input.Sources) == 0 || len(input.Sources) > maxBatchDownloadSources {
 		return SubmitDownloadBatchResult{}, appError(CodeDownloadSourceInvalid, "一次可提交 1 到 50 个链接", nil)
+	}
+	overrides := make(map[int]string, len(input.OfflineFailureOverrides))
+	for _, override := range input.OfflineFailureOverrides {
+		if override.Index < 0 || override.Index >= len(input.Sources) || len(override.ConfirmationToken) != 64 || overrides[override.Index] != "" {
+			return SubmitDownloadBatchResult{}, appError(CodeInvalidRequest, "批量离线确认索引无效", nil)
+		}
+		overrides[override.Index] = override.ConfirmationToken
 	}
 	result := SubmitDownloadBatchResult{Results: make([]SubmitDownloadBatchItem, 0, len(input.Sources))}
 	seen := make(map[string]struct{}, len(input.Sources))
@@ -261,12 +315,16 @@ func (s *DownloadService) SubmitBatch(ctx context.Context, actor Actor, input Su
 			if displayName != "" && len(input.Sources) > 1 {
 				displayName = fmt.Sprintf("%s #%d", displayName, index+1)
 			}
-			created, err := s.Submit(ctx, actor, SubmitDownloadInput{DownloaderID: input.DownloaderID, MediaLibraryID: input.MediaLibraryID, ProfileID: input.ProfileID, DisplayName: displayName, Priority: input.Priority, Source: DownloadSourceInput{Kind: input.SourceKind, URL: source}}, request)
+			created, err := s.Submit(ctx, actor, SubmitDownloadInput{OfflineFailureOverrideToken: overrides[index], DownloaderID: input.DownloaderID, MediaLibraryID: input.MediaLibraryID, ProfileID: input.ProfileID, DisplayName: displayName, Priority: input.Priority, Source: DownloadSourceInput{Kind: input.SourceKind, URL: source}}, request)
 			if err == nil {
 				item.Task = &created
 				result.Submitted++
 			} else {
 				item.ErrorCode, item.Message = ErrorCode(err), ErrorMessage(err)
+				var application *AppError
+				if errors.As(err, &application) && application.Code == CodeOfflineConfirmationRequired {
+					item.OfflineFailureWarning = application.OfflineFailureWarning
+				}
 			}
 		}
 		if item.Task == nil {
@@ -288,26 +346,40 @@ type DownloadRecognitionIdentity struct {
 }
 
 type downloadSourceEnvelope struct {
-	ShareSelection     *cloud.ShareSelection `json:"share_selection,omitempty"`
-	Kind               string                `json:"kind"`
-	URL                string                `json:"url,omitempty"`
-	Torrent            []byte                `json:"torrent,omitempty"`
-	Filename           string                `json:"filename,omitempty"`
-	ProviderItemID     string                `json:"provider_item_id,omitempty"`
-	PluginConnectionID string                `json:"plugin_connection_id,omitempty"`
-	PluginItemID       string                `json:"plugin_item_id,omitempty"`
-	PluginSegmentID    string                `json:"plugin_segment_id,omitempty"`
-	PluginVersionID    string                `json:"plugin_version_id,omitempty"`
-	PluginVariantID    string                `json:"plugin_variant_id,omitempty"`
+	OfflineRequired        *downloadpkg.OfflineRequiredPlan `json:"offline_required,omitempty"`
+	ContentSelection       *resourcecontent.Selection       `json:"content_selection,omitempty"`
+	ContentSelectionDigest string                           `json:"content_selection_digest,omitempty"`
+	SelectionMode          string                           `json:"selection_mode,omitempty"`
+	ShareSelection         *cloud.ShareSelection            `json:"share_selection,omitempty"`
+	Kind                   string                           `json:"kind"`
+	URL                    string                           `json:"url,omitempty"`
+	Torrent                []byte                           `json:"torrent,omitempty"`
+	Filename               string                           `json:"filename,omitempty"`
+	ProviderItemID         string                           `json:"provider_item_id,omitempty"`
+	PluginConnectionID     string                           `json:"plugin_connection_id,omitempty"`
+	PluginItemID           string                           `json:"plugin_item_id,omitempty"`
+	PluginSegmentID        string                           `json:"plugin_segment_id,omitempty"`
+	PluginVersionID        string                           `json:"plugin_version_id,omitempty"`
+	PluginVariantID        string                           `json:"plugin_variant_id,omitempty"`
 }
 
 type downloadJobPayload struct {
 	DownloadTaskID        string `json:"download_task_id"`
 	SourceSiteID          uint   `json:"source_site_id,omitempty"`
 	ResourceAccessVersion int    `json:"resource_access_version,omitempty"`
+	ControlIntent         string `json:"control_intent,omitempty"`
+	ControlDeleteData     bool   `json:"control_delete_data,omitempty"`
 }
 
 type DownloadTaskSummary struct {
+	AcquisitionState       string     `json:"acquisition_state,omitempty"`
+	OfflineStartedAt       *time.Time `json:"offline_started_at,omitempty"`
+	OfflineDeadlineAt      *time.Time `json:"offline_deadline_at,omitempty"`
+	OfflineReadyAt         *time.Time `json:"offline_ready_at,omitempty"`
+	OfflineStartProvenance string     `json:"offline_start_provenance,omitempty"`
+	// Internal observation from the actual insert/idempotency branch. Never sent
+	// to clients or inferred from a successful return/time-based heuristic.
+	submissionOutcome string
 	ShareValidation   *SiteShareValidation  `json:"share_validation,omitempty"`
 	SelectionTasks    []DownloadTaskSummary `json:"selection_tasks,omitempty"`
 	SelectionPending  int                   `json:"selection_pending,omitempty"`
@@ -322,6 +394,7 @@ type DownloadTaskSummary struct {
 	JobStatus         string                `json:"job_status"`
 	ProviderStatus    string                `json:"provider_status"`
 	Phase             string                `json:"phase"`
+	ControlPending    bool                  `json:"control_pending,omitempty"`
 	Progress          *float64              `json:"progress"`
 	BytesCompleted    *int64                `json:"bytes_completed"`
 	BytesTotal        *int64                `json:"bytes_total"`
@@ -359,6 +432,8 @@ type DownloadTaskSummary struct {
 	TransferTaskID    string                `json:"transfer_task_id"`
 	TransferJobID     string                `json:"transfer_job_id"`
 	TransferJobStatus string                `json:"transfer_job_status"`
+	CanRetryImport    bool                  `json:"can_retry_import,omitempty"`
+	RetryImportHint   string                `json:"retry_import_hint,omitempty"`
 	SeedingTaskID     string                `json:"seeding_task_id"`
 	SeedingJobID      string                `json:"seeding_job_id"`
 	SeedingJobStatus  string                `json:"seeding_job_status"`
@@ -375,8 +450,21 @@ const (
 	DownloadListScopeAll     = "all"
 )
 
-func (s *DownloadService) Submit(ctx context.Context, actor Actor, input SubmitDownloadInput, request RequestContext) (DownloadTaskSummary, error) {
-	if !actor.Can(authz.PermissionDownloadsCreate) {
+func (s *DownloadService) Submit(ctx context.Context, actor Actor, input SubmitDownloadInput, request RequestContext) (result DownloadTaskSummary, resultErr error) {
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		fields := map[string]any{"user_id": actor.User.ID, "downloader_id": input.DownloaderID, "error_code": ErrorCode(resultErr)}
+		if input.MediaLibraryID != nil {
+			fields["library_id"] = *input.MediaLibraryID
+		}
+		if input.SourceSiteID > 0 {
+			fields["site_id"] = input.SourceSiteID
+		}
+		serverlog.RecordBusiness(ctx, s.log, serverlog.OperationDownloadTask, serverlog.BusinessEvent{Code: "download.request.failed", Stage: "enqueue", Outcome: "failed", Message: "下载请求未获接受，未确认新任务创建；请结合当前权限、下载器与目标路线错误码检查", Fields: fields})
+	}()
+	if !actor.HasPermission(authz.PermissionDownloadsCreate) {
 		return DownloadTaskSummary{}, appError(CodePermissionDenied, "无权创建下载任务", nil)
 	}
 	downloaderID := strings.TrimSpace(input.DownloaderID)
@@ -390,6 +478,7 @@ func (s *DownloadService) Submit(ctx context.Context, actor Actor, input SubmitD
 }
 
 func (s *DownloadService) submit(ctx context.Context, ownerID uint, input SubmitDownloadInput, request RequestContext, sourceOrigin, ingestSourceKey, providerItemID string) (DownloadTaskSummary, error) {
+	var replacingFollowTask *models.DownloadTask
 	input.FollowSubscriptionID = strings.TrimSpace(input.FollowSubscriptionID)
 	input.FollowResourceFingerprint = strings.TrimSpace(input.FollowResourceFingerprint)
 	if (input.FollowSubscriptionID == "") != (input.FollowResourceFingerprint == "") || len(input.FollowSubscriptionID) > 36 || len(input.FollowResourceFingerprint) > 64 {
@@ -398,17 +487,18 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 	if input.FollowSubscriptionID != "" {
 		var existing models.DownloadTask
 		if err := s.db.Where("follow_subscription_id = ? AND follow_resource_fingerprint = ?", input.FollowSubscriptionID, input.FollowResourceFingerprint).First(&existing).Error; err == nil {
+			if downloadCompletionPending(existing) {
+				return DownloadTaskSummary{}, appError("download_completion_pending", "原下载已完成，正在核对原文件并继续入库", nil)
+			}
+			if existing.LastErrorCode == downloadCancellationPending {
+				return DownloadTaskSummary{}, appError(downloadCancellationPending, downloadCancellationMessage, nil)
+			}
 			if existing.Phase != models.DownloadTaskStatusFailed && existing.Phase != models.DownloadTaskStatusCancelled {
 				var job models.Job
 				_ = s.db.First(&job, "id = ?", existing.JobID).Error
-				return downloadTaskSummary(existing, job.Status), nil
+				return s.observedSubmission(ctx, existing, job.Status, "reused", input.SourceSiteID), nil
 			}
-			result := s.db.Model(&models.DownloadTask{}).
-				Where("id = ? AND phase IN ?", existing.ID, []string{models.DownloadTaskStatusFailed, models.DownloadTaskStatusCancelled}).
-				Updates(map[string]any{"follow_subscription_id": "", "follow_resource_fingerprint": ""})
-			if result.Error != nil {
-				return DownloadTaskSummary{}, result.Error
-			}
+			replacingFollowTask = &existing
 		} else if err != gorm.ErrRecordNotFound {
 			return DownloadTaskSummary{}, err
 		}
@@ -435,7 +525,8 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 	if source.Kind == downloadpkg.SourceProviderItem && sourceOrigin != models.DownloadSourceOriginProviderIngest {
 		return DownloadTaskSummary{}, appError(CodeDownloadSourceInvalid, "内部摄取来源不能由用户提交", nil)
 	}
-	if source.Kind == downloadpkg.SourceTorrent && downloaderRecord.Type == models.DownloaderTypePan115Offline {
+	capabilities, capabilitiesKnown := s.downloader.registry.Capabilities(downloaderRecord.Type)
+	if source.Kind == downloadpkg.SourceTorrent && source.ContentSelection == nil && (!capabilitiesKnown || capabilities.NativeOffline) {
 		return DownloadTaskSummary{}, appError(CodeDownloadSourceInvalid, "种子文件只能提交到非网盘 BT 下载器", nil)
 	}
 	if input.SourceSiteID != 0 {
@@ -443,11 +534,11 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		if err := s.db.WithContext(ctx).First(&site, input.SourceSiteID).Error; err != nil {
 			return DownloadTaskSummary{}, appError(CodeSiteUnavailable, "站点不存在或已停用", err)
 		}
-		if err := validateSiteDownloadSource(downloaderRecord, source.Kind, site); err != nil {
+		if err := validateSelectedSiteDownloadSource(downloaderRecord, source, input.Source.selectionOrigin, ownerID, site); err != nil {
 			return DownloadTaskSummary{}, err
 		}
 	}
-	if source.Kind == downloadpkg.SourcePan115Share {
+	if isCloudShareSource(source.Kind) {
 		sourceOrigin = models.DownloadSourceOriginShare
 	}
 	if normalizeExecutionLocation(downloaderRecord.ExecutionLocation) == models.NodeLocationRemote && downloaderRecord.Type == models.DownloaderTypePan115Offline && source.Kind == downloadpkg.SourceURL && !strings.HasPrefix(strings.ToLower(source.URL), "magnet:") {
@@ -456,13 +547,29 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 	if normalizeExecutionLocation(downloaderRecord.ExecutionLocation) == models.NodeLocationRemote && downloaderRecord.Type == models.DownloaderTypePan115Offline && input.MediaLibraryID == nil {
 		return DownloadTaskSummary{}, appError(CodeMediaLibraryStorageUnavailable, "传输节点下载必须选择唯一的最终媒体库", nil)
 	}
-	capabilities, capabilitiesKnown := s.downloader.registry.Capabilities(downloaderRecord.Type)
+	if source.ContentSelection != nil {
+		if err := s.downloader.validateContentSelectionExecutor(downloaderRecord, downloadpkg.Source{Kind: source.Kind, URL: source.URL, Torrent: source.Torrent, ContentSelection: source.ContentSelection, AllFilesVerified: source.SelectionMode == "verified_all"}); err != nil {
+			return DownloadTaskSummary{}, err
+		}
+		// Full-coverage proof does not change a selective executor's mode. Only
+		// the separately admitted local native-offline compatibility route may
+		// use ordinary URI parameters at execution.
+		if source.SelectionMode == "verified_all" && !s.downloader.verifiedAllExecutor(downloaderRecord, downloadpkg.Source{Kind: source.Kind, URL: source.URL, Torrent: source.Torrent, ContentSelection: source.ContentSelection, AllFilesVerified: true}) {
+			source.SelectionMode = "files"
+		}
+	}
+	if source.Kind == downloadpkg.SourceQuarkShare && downloaderRecord.Type != models.DownloaderTypeQuarkShare || downloaderRecord.Type == models.DownloaderTypeQuarkShare && source.Kind != downloadpkg.SourceQuarkShare && source.Kind != downloadpkg.SourceProviderItem {
+		return DownloadTaskSummary{}, appError(CodeDownloadSourceInvalid, "夸克分享接收器只接收夸克分享，不支持离线下载", nil)
+	}
+	if normalizeExecutionLocation(downloaderRecord.ExecutionLocation) == models.NodeLocationRemote && downloaderRecord.Type == models.DownloaderTypeQuarkShare && (source.Kind != downloadpkg.SourceQuarkShare || source.ShareSelection == nil) {
+		return DownloadTaskSummary{}, appError(CodeDownloadSourceInvalid, "节点夸克转存需要先预览分享并选择文件，不能直接提交未确认的分享或接管目录", nil)
+	}
 	if source.Kind == downloadpkg.SourcePan115Share && (!capabilitiesKnown || !capabilities.ShareReceive || downloaderRecord.Type != models.DownloaderTypePan115Offline) {
 		return DownloadTaskSummary{}, appError(CodeDownloadSourceInvalid, "所选下载器不支持 115 分享转存", nil)
 	}
 	var profile models.MediaClassificationProfile
 	var target *downloadTargetSnapshot
-	if input.MediaLibraryID != nil || source.Kind == downloadpkg.SourcePan115Share || source.Kind == downloadpkg.SourceProviderItem {
+	if input.MediaLibraryID != nil || isCloudShareSource(source.Kind) || source.Kind == downloadpkg.SourceProviderItem {
 		requested := uint(0)
 		if input.MediaLibraryID != nil {
 			requested = *input.MediaLibraryID
@@ -481,6 +588,19 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		}
 		if err := profileQuery.First(&profile).Error; err != nil {
 			return DownloadTaskSummary{}, appError(CodeMediaLibraryProfileUnavailable, "媒体分类规则不存在", err)
+		}
+	}
+	shareValidation := input.shareValidation
+	if isCloudShareSource(source.Kind) {
+		if shareValidation == nil {
+			var err error
+			shareValidation, err = s.validateShareSubmission(ctx, ownerID, downloaderRecord.ID, source.Kind, source.URL)
+			if err != nil {
+				return DownloadTaskSummary{}, err
+			}
+		}
+		if err := shareValidation.guard(s.db.WithContext(ctx), ownerID, downloaderRecord.ID, source.URL); err != nil {
+			return DownloadTaskSummary{}, err
 		}
 	}
 	rules, err := classification.DecodeStrict([]byte(profile.RulesJSON))
@@ -549,6 +669,15 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		sourceOrigin = models.DownloadSourceOriginPlugin
 	}
 	record := models.DownloadTask{ID: taskID, OwnerID: ownerID, DownloaderID: &downloaderRecord.ID, DownloaderName: downloaderRecord.Name, ProviderType: downloaderRecord.Type, ExecutionLocation: executionLocation, NodeID: downloaderRecord.NodeID, NodeName: downloaderRecord.NodeName, ProviderTag: "omc-" + taskID, SourceCiphertext: encryptedSource, StagingAbsolutePath: staging.AbsolutePath, IngestSourceKey: strings.TrimSpace(ingestSourceKey), SourceOrigin: sourceOrigin, PluginID: strings.TrimSpace(input.PluginID), PluginVersion: strings.TrimSpace(input.PluginVersion), PluginConnectionID: strings.TrimSpace(input.PluginConnectionID), PluginResourceClaimID: strings.TrimSpace(input.PluginResourceClaimID), FollowSubscriptionID: input.FollowSubscriptionID, FollowResourceFingerprint: input.FollowResourceFingerprint, ProfileID: profile.ID, ProfileRevision: profile.Revision, ProfileRulesJSON: canonicalRules, ProfileBuiltinRecognitionPacksJSON: organization.BuiltinRecognitionPacksJSON, ProfileRecognitionRulesJSON: organization.RecognitionRulesJSON, SeedingCleanupEnabled: seedingPolicy.CleanupEnabled, SeedingMinimumMinutes: seedingPolicy.MinimumSeedMinutes, SeedingMinimumRatio: seedingPolicy.MinimumRatio, SeedingCompletionMode: seedingPolicy.CompletionMode, DisplayName: displayName, Phase: models.DownloadTaskStatusQueued, CreatedAt: now, UpdatedAt: now}
+	record.ContentSelectionRequired = source.ContentSelection != nil
+	selectionGroup, err := s.prepareBTSelectionGroup(ownerID, downloaderRecord, source, staging.AbsolutePath, input)
+	if err != nil {
+		return DownloadTaskSummary{}, err
+	}
+	if selectionGroup != nil {
+		record.BTSelectionGroupID = selectionGroup.ID
+		record.StagingAbsolutePath = selectionGroup.Workspace
+	}
 	if executionLocation == models.NodeLocationRemote {
 		if record.NodeID == nil || strings.TrimSpace(record.NodeName) == "" {
 			return DownloadTaskSummary{}, appError(CodeDownloaderUnavailable, "下载器的传输节点绑定不完整", nil)
@@ -570,14 +699,21 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		record.IdentityRevision = 1
 		record.RecognitionOverrideSeason = cloneInt(input.RecognitionOverride.Season)
 		record.RecognitionOverrideEpisode = cloneInt(input.RecognitionOverride.Episode)
-		identity := MediaIdentitySnapshot{Version: 1, Revision: 1, Source: input.RecognitionOverride.Source, Status: input.RecognitionOverride.Status, Locked: input.RecognitionOverride.Locked, TMDBID: cloneInt64(&input.RecognitionOverride.TMDBID), MediaType: input.RecognitionOverride.MediaType, Title: displayName}
+		identity := MediaIdentitySnapshot{Version: 1, Revision: 1, Source: input.RecognitionOverride.Source, Status: input.RecognitionOverride.Status, Locked: input.RecognitionOverride.Locked, TMDBID: cloneInt64(&input.RecognitionOverride.TMDBID), MediaType: input.RecognitionOverride.MediaType, Title: displayName, Season: cloneInt(input.RecognitionOverride.Season), Episode: cloneInt(input.RecognitionOverride.Episode)}
 		if rawIdentity, marshalErr := json.Marshal(identity); marshalErr == nil {
 			record.IdentitySnapshotJSON = string(rawIdentity)
 		}
 	}
-	if downloaderRecord.Type == models.DownloaderTypePan115Offline {
+	if isCloudShareDownloader(downloaderRecord.Type) {
 		record.StagingStorageID = downloaderRecord.StorageID
 		record.StagingRelativePath = "/"
+		if downloaderRecord.Type == models.DownloaderTypeQuarkShare {
+			record.StagingRelativePath = downloaderRecord.ProviderDirectoryPath
+			if record.StagingRelativePath == "" {
+				record.StagingRelativePath = "/"
+			}
+			record.StagingProviderDirectoryID = strings.TrimSpace(downloaderRecord.ProviderDirectoryID)
+		}
 		if executionLocation == models.NodeLocationRemote {
 			record.StagingProviderDirectoryID = strings.TrimSpace(downloaderRecord.ProviderDirectoryID)
 		}
@@ -586,7 +722,7 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		// The media-library intake directory is an override only for share
 		// receive and internally adopted provider items. Ordinary 115 offline
 		// downloads must keep using the downloader's own configured directory.
-		if executionLocation != models.NodeLocationRemote && (source.Kind == downloadpkg.SourcePan115Share || source.Kind == downloadpkg.SourceProviderItem) {
+		if executionLocation != models.NodeLocationRemote && (isCloudShareSource(source.Kind) || source.Kind == downloadpkg.SourceProviderItem) {
 			record.StagingProviderDirectoryID = target.IngestProviderRootID
 		}
 		record.TargetLibraryID = &target.LibraryID
@@ -603,6 +739,9 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		record.TransferRouteVersion = target.RouteVersion
 		record.TransferMode = target.TransferMode
 		record.ConflictPolicy = target.ConflictPolicy
+		if input.PreserveExistingVersions {
+			record.ConflictPolicy = models.MediaLibraryConflictRename
+		}
 		record.MovieDirectoryTemplate = organization.MovieDirectoryTemplate
 		record.MovieFilenameTemplate = organization.MovieFilenameTemplate
 		record.TVDirectoryTemplate = organization.TVDirectoryTemplate
@@ -615,6 +754,16 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		}
 		record.RoutePlanRevision, record.RoutePlanDigest = revision, digest
 	}
+	if err := s.freezeOfflineAcquisition(ctx, &record, downloaderRecord, source); err != nil {
+		return DownloadTaskSummary{}, err
+	}
+	confirmation, replay, err := s.prepareOfflineConfirmation(ctx, &record, input)
+	if err != nil {
+		return DownloadTaskSummary{}, err
+	}
+	if replay != nil {
+		return *replay, nil
+	}
 	job, err := s.queue.EnqueueWith(EnqueueJobInput{OwnerID: ownerID, JobType: "download", Priority: input.Priority, DisplayName: displayName, Provider: downloaderRecord.Type, ResourceKey: downloadQueueResourceKey(downloaderRecord), Payload: downloadJobPayload{DownloadTaskID: taskID, SourceSiteID: input.SourceSiteID, ResourceAccessVersion: 1}}, func(tx *gorm.DB, job models.Job) error {
 		current, err := NewAuthorizationService(tx).Resolve(ownerID)
 		if err != nil {
@@ -622,6 +771,11 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 		}
 		if !current.CanResource(authz.PermissionDownloadsCreate, models.AuthorizationResourceDownloader, downloaderRecord.ID) || (input.MediaLibraryID != nil && !current.CanIngestLibrary(uintID(*input.MediaLibraryID))) || (input.SourceSiteID != 0 && !current.CanResource(authz.PermissionDiscoveryRead, models.AuthorizationResourceSite, uintID(input.SourceSiteID))) {
 			return appError(CodePermissionDenied, "当前权限不允许创建这个下载或入库任务", nil)
+		}
+		if isCloudShareSource(source.Kind) {
+			if err := shareValidation.guard(tx, ownerID, downloaderRecord.ID, source.URL); err != nil {
+				return err
+			}
 		}
 		if input.BeforePersist != nil {
 			if err := input.BeforePersist(tx); err != nil {
@@ -633,11 +787,14 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 			if err := tx.First(&site, input.SourceSiteID).Error; err != nil {
 				return appError(CodeSiteUnavailable, "站点不存在或已停用", err)
 			}
-			if err := validateSiteDownloadSource(downloaderRecord, source.Kind, site); err != nil {
+			if err := validateSelectedSiteDownloadSource(downloaderRecord, source, input.Source.selectionOrigin, ownerID, site); err != nil {
 				return err
 			}
 		}
 		if executionLocation == models.NodeLocationRemote {
+			if err := validateQuarkNodeTaskAdmission(tx, downloaderRecord, record); err != nil {
+				return err
+			}
 			_, revision, digest, routeErr := nodeTaskRoutePlan(tx, downloaderRecord, record.StagingAbsolutePath, requestedTargetID(record.TargetLibraryID))
 			if routeErr != nil {
 				return routeErr
@@ -646,9 +803,41 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 				return appError(CodeConflict, "下载器的传输节点或路径映射已变化，请重新提交任务", nil)
 			}
 		}
+		if err := consumeOfflineConfirmationTx(tx, record, input, confirmation, current.User.AuthzVersion, s.queue.clock.Now(), s.downloader); err != nil {
+			return err
+		}
 		record.JobID = job.ID
+		if input.FollowSubscriptionID != "" {
+			// Releasing the failed occurrence and accepting its replacement are
+			// one commit. Validation/permission/lifecycle/AfterPersist failure
+			// must leave the original completed package's binding untouched.
+			var previous models.DownloadTask
+			err := tx.Where("follow_subscription_id = ? AND follow_resource_fingerprint = ?", input.FollowSubscriptionID, input.FollowResourceFingerprint).First(&previous).Error
+			if err == nil {
+				if replacingFollowTask == nil || previous.ID != replacingFollowTask.ID || previous.OwnerID != ownerID || (previous.LastErrorCode == downloadCancellationPending || previous.OfflineStopPending) && !(previous.LastErrorCode == CodeOfflineDeadlineExceeded && (record.OfflineKind == "" || record.OfflineAccountNamespace != previous.OfflineAccountNamespace)) || downloadCompletionPending(previous) || previous.Phase != models.DownloadTaskStatusFailed && previous.Phase != models.DownloadTaskStatusCancelled {
+					return appError(CodeConflict, "原追更下载任务状态已变化，请重试", nil)
+				}
+				release := downloadIdentityObservedQuery(tx, *replacingFollowTask).Where("phase = ?", replacingFollowTask.Phase).Updates(map[string]any{"follow_subscription_id": "", "follow_resource_fingerprint": ""})
+				if release.Error != nil {
+					return release.Error
+				}
+				if release.RowsAffected != 1 {
+					return appError(CodeConflict, "原追更下载任务状态已变化，请重试", nil)
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
 		if err := tx.Create(&record).Error; err != nil {
 			return err
+		}
+		if err := attachBTSelectionRef(tx, selectionGroup, record, source, s.credentials); err != nil {
+			return err
+		}
+		if input.AfterPersist != nil {
+			if err := input.AfterPersist(tx, record); err != nil {
+				return err
+			}
 		}
 		metadata := map[string]any{"downloader_id": downloaderRecord.ID, "provider_type": downloaderRecord.Type, "source_kind": source.Kind}
 		if record.TargetLibraryID != nil {
@@ -660,15 +849,15 @@ func (s *DownloadService) submit(ctx context.Context, ownerID uint, input Submit
 	if err != nil {
 		if input.FollowSubscriptionID != "" {
 			var existing models.DownloadTask
-			if queryErr := s.db.Where("follow_subscription_id = ? AND follow_resource_fingerprint = ?", input.FollowSubscriptionID, input.FollowResourceFingerprint).First(&existing).Error; queryErr == nil {
+			if queryErr := s.db.Where("follow_subscription_id = ? AND follow_resource_fingerprint = ?", input.FollowSubscriptionID, input.FollowResourceFingerprint).First(&existing).Error; queryErr == nil && existing.Phase != models.DownloadTaskStatusFailed && existing.Phase != models.DownloadTaskStatusCancelled {
 				var existingJob models.Job
 				_ = s.db.First(&existingJob, "id = ?", existing.JobID).Error
-				return downloadTaskSummary(existing, existingJob.Status), nil
+				return s.observedSubmission(ctx, existing, existingJob.Status, "reused", input.SourceSiteID), nil
 			}
 		}
 		return DownloadTaskSummary{}, err
 	}
-	return downloadTaskSummary(record, job.Status), nil
+	return s.observedSubmission(ctx, record, job.Status, "created", input.SourceSiteID), nil
 }
 
 func validDownloadIdentityBinding(identity DownloadRecognitionIdentity) bool {
@@ -676,7 +865,7 @@ func validDownloadIdentityBinding(identity DownloadRecognitionIdentity) bool {
 	case mediaIdentitySourceManual:
 		return identity.Locked && identity.Status == mediaIdentityStatusVerified
 	case mediaIdentitySourceDirectID:
-		return identity.Status == mediaIdentityStatusVerified || identity.Status == mediaIdentityStatusProvisional
+		return !identity.Locked && (identity.Status == mediaIdentityStatusVerified || identity.Status == mediaIdentityStatusProvisional)
 	case mediaIdentitySourceAutomatic, mediaIdentitySourceAI:
 		return !identity.Locked && (identity.Status == mediaIdentityStatusVerified || identity.Status == mediaIdentityStatusProvisional)
 	default:
@@ -895,6 +1084,22 @@ func (s *DownloadService) cleanupManagedProviderTag(ctx context.Context, task *m
 	if task == nil || task.ProviderType != models.DownloaderTypeQBittorrent || strings.TrimSpace(task.ProviderTag) == "" || !isEstablishedProviderTask(task.ProviderTaskID) {
 		return nil
 	}
+	if retain, ok := client.(interface{ RetainManagedTag() bool }); ok && retain.RetainManagedTag() {
+		return nil
+	}
+	if task.SourceCiphertext != "" {
+		plain, err := s.credentials.Decrypt(downloadSourcePurpose(task.ID), task.SourceCiphertext)
+		if err != nil {
+			return err
+		}
+		var source downloadSourceEnvelope
+		if json.Unmarshal([]byte(plain), &source) != nil {
+			return appError("download_source_invalid", "下载来源记录无效", nil)
+		}
+		if source.SelectionMode == "files" || source.ContentSelection != nil {
+			return nil
+		}
+	}
 	cleaner, ok := client.(downloadpkg.ManagedTagCleaner)
 	if !ok {
 		return errManagedTagCleanupUnsupported
@@ -958,8 +1163,8 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 	if !actor.Can(authz.PermissionDownloadsReadAll) {
 		query = query.Where("download_tasks.owner_id = ?", actor.User.ID)
 	}
-	historySQL := `(download_scope_job.status = ? OR (download_scope_job.status = ? AND (transfer_scope.id IS NULL OR (transfer_scope_job.status = ? AND (seeding_scope.id IS NULL OR seeding_scope_job.status = ?)))))`
-	historyArgs := []any{models.JobStatusCancelled, models.JobStatusCompleted, models.JobStatusCompleted, models.JobStatusCompleted}
+	historySQL := `(download_tasks.phase = ? OR download_scope_job.status = ? OR (download_scope_job.status = ? AND (transfer_scope.id IS NULL OR (transfer_scope_job.status IN ? AND (seeding_scope.id IS NULL OR seeding_scope_job.status = ?)))))`
+	historyArgs := []any{models.DownloadTaskStatusCancelled, models.JobStatusCancelled, models.JobStatusCompleted, []string{models.JobStatusCompleted, models.JobStatusCancelled}, models.JobStatusCompleted}
 	switch scope {
 	case DownloadListScopeHistory:
 		query = query.Where(historySQL, historyArgs...)
@@ -981,14 +1186,7 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 	jobs := map[string]string{}
 	resources := map[string]jobResourceAccess{}
 	waitReasons := map[string]*JobWaitReasonDTO{}
-	type transferSummary struct {
-		ID             string
-		DownloadTaskID string
-		JobID          string
-		Phase          string
-		JobStatus      string
-	}
-	transfers := map[string]transferSummary{}
+	transfers := map[string]transferProjectionRow{}
 	type seedingSummary struct {
 		ID             string
 		DownloadTaskID string
@@ -1025,12 +1223,11 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 		for _, record := range records {
 			taskIDs = append(taskIDs, record.ID)
 		}
-		var rows []transferSummary
-		if err := s.db.Table("transfer_tasks AS transfer").
-			Select("transfer.id, transfer.download_task_id, transfer.job_id, transfer.phase, jobs.status AS job_status").
-			Joins("LEFT JOIN jobs ON jobs.id = transfer.job_id").
+		var rows []transferProjectionRow
+		if err := transferWithDownload(s.db).
+			Select(transferRetryColumns+", transfer.job_id, transfer.phase, transfer.owner_id").
 			Where("transfer.download_task_id IN ?", taskIDs).
-			Find(&rows).Error; err != nil {
+			Scan(&rows).Error; err != nil {
 			return nil, 0, err
 		}
 		for _, transfer := range rows {
@@ -1052,11 +1249,26 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 	for _, record := range records {
 		item := downloadTaskSummary(record, jobs[record.JobID])
 		item.WaitReason = waitReasons[record.JobID]
+		if blocked, err := downloadCapacityBlocked(s.db, record); err != nil {
+			return nil, 0, err
+		} else if blocked {
+			item.AcquisitionState = "waiting_capacity"
+			if item.WaitReason == nil {
+				item.WaitReason = &JobWaitReasonDTO{Code: "downloader_capacity", Message: "等待所选下载器的并发名额，已有任务继续运行"}
+			}
+		}
+		if item.AcquisitionState == "observing" && (item.WaitReason == nil || item.WaitReason.Code == "retry_at") {
+			item.WaitReason = &JobWaitReasonDTO{Code: "download_observation_pending", Message: "原下载仍在进行，等待下一次状态核对"}
+		}
 		if transfer, ok := transfers[record.ID]; ok {
 			item.TransferPhase = transfer.Phase
 			item.TransferTaskID = transfer.ID
 			item.TransferJobID = transfer.JobID
 			item.TransferJobStatus = transfer.JobStatus
+			if item.JobStatus == models.JobStatusCompleted {
+				s.queue.projectImportRetry(actor, &transfer, resources[record.JobID])
+				item.CanRetryImport, item.RetryImportHint = transfer.CanRetryImport, transfer.RetryImportHint
+			}
 		}
 		if seed, ok := seeding[record.ID]; ok {
 			item.SeedingTaskID = seed.ID
@@ -1074,7 +1286,7 @@ func (s *DownloadService) ListScoped(actor Actor, scope string, limit int) ([]Do
 }
 
 func downloadLifecycleScope(item DownloadTaskSummary) string {
-	if item.JobStatus == models.JobStatusCancelled {
+	if item.Phase == models.DownloadTaskStatusCancelled || item.JobStatus == models.JobStatusCancelled {
 		return DownloadListScopeHistory
 	}
 	if item.JobStatus != models.JobStatusCompleted {
@@ -1083,7 +1295,7 @@ func downloadLifecycleScope(item DownloadTaskSummary) string {
 	if item.TransferTaskID == "" {
 		return DownloadListScopeHistory
 	}
-	if item.TransferJobStatus != models.JobStatusCompleted {
+	if item.TransferJobStatus != models.JobStatusCompleted && item.TransferJobStatus != models.JobStatusCancelled {
 		return DownloadListScopeActive
 	}
 	if item.SeedingTaskID != "" && item.SeedingJobStatus != models.JobStatusCompleted {
@@ -1092,10 +1304,9 @@ func downloadLifecycleScope(item DownloadTaskSummary) string {
 	return DownloadListScopeHistory
 }
 
-// Delete removes a terminal OhMyCine record. The provider task must be removed
-// first; deleteData controls whether its source/temporary files are removed as
-// well. A later database failure leaves the terminal local fact available for
-// an idempotent retry.
+// Delete removes a terminal OhMyCine record. Default record removal retains
+// private control state when the provider is unavailable. deleteData requests
+// cleanup of the original task-owned source/temporary files as well.
 func (s *DownloadService) Delete(ctx context.Context, actor Actor, id string, deleteData bool, request RequestContext) error {
 	var task models.DownloadTask
 	if err := s.db.First(&task, "id = ?", strings.TrimSpace(id)).Error; err != nil {
@@ -1110,6 +1321,22 @@ func (s *DownloadService) Delete(ctx context.Context, actor Actor, id string, de
 	}
 	if !actor.Can(authz.PermissionDownloadsManageAll) && !actor.Can(authz.PermissionJobsControlAll) && (task.OwnerID != actor.User.ID || !actor.Can(authz.PermissionJobsControlOwn)) {
 		return appError(CodePermissionDenied, "无权删除该下载任务", nil)
+	}
+	preparationCleanup := false
+	if deleteData && downloadPreparationCandidate(task) {
+		// Eligibility is a read-only check. Actual cleanup runs under the queued
+		// control lease after the original submission has exited, then checks
+		// these same immutable source/receipt facts again.
+		preparationCleanup, _ = s.abandonDownloadPreparation(ctx, task, false)
+	}
+	if preparationCleanup || downloadSubmissionUnconfirmed(task) || downloadPreparationNeedsControl(task) || task.LastErrorCode == downloadCancellationPending || task.OfflineStopPending {
+		if deleteData && !preparationCleanup {
+			return appError("downloader_submission_unconfirmed", "原云端操作尚在核对，可先移除记录并保留文件；确认原操作后才能删除数据", nil)
+		}
+		return s.requestPendingDownloadControl(actor, task.ID, true, request, deleteData)
+	}
+	if task.HistoryClearedAt != nil {
+		return nil
 	}
 	completedHistory := job.Status == models.JobStatusCompleted
 	if !completedHistory && job.Status != models.JobStatusFailed && job.Status != models.JobStatusCancelled {
@@ -1126,6 +1353,11 @@ func (s *DownloadService) Delete(ctx context.Context, actor Actor, id string, de
 	}
 	providerCleanup, err := s.removeProviderTask(ctx, task, deleteData)
 	if err != nil {
+		if !deleteData {
+			// Display removal does not require a reachable provider. Keep the
+			// original identity privately for keep-file cancellation instead.
+			return s.requestPendingDownloadControl(actor, task.ID, true, request)
+		}
 		return err
 	}
 	if completedHistory {
@@ -1134,11 +1366,9 @@ func (s *DownloadService) Delete(ctx context.Context, actor Actor, id string, de
 	return s.deleteLocalRecord(task.ID, job.ID, &actor.User.ID, "download.delete", providerCleanup, request)
 }
 
-// CancelPipeline first removes the provider task while retaining its files,
-// then stops OhMyCine orchestration. It applies after any stage (download,
-// recognition, transfer, import, retry/wait) and deliberately turns the parent
-// download into retained cancelled history so a later explicit DELETE remains
-// a separate, idempotent record operation.
+// CancelPipeline stops further intake and retains source files. Known tasks
+// are removed before normal cancellation. An unknown submission keeps a durable
+// reconciliation owner while the visible pipeline becomes cancelled history.
 func (s *DownloadService) CancelPipeline(ctx context.Context, actor Actor, id string, request RequestContext) error {
 	return s.cancelPipeline(ctx, actor, id, request, 0)
 }
@@ -1151,6 +1381,16 @@ func (s *DownloadService) cancelPipeline(ctx context.Context, actor Actor, id st
 	}
 	if !actor.Can(authz.PermissionDownloadsManageAll) && !actor.Can(authz.PermissionJobsControlAll) && (task.OwnerID != actor.User.ID || !actor.Can(authz.PermissionJobsControlOwn)) {
 		return appError(CodePermissionDenied, "无权取消该下载流水线", nil)
+	}
+	if downloadSubmissionUnconfirmed(task) || downloadPreparationNeedsControl(task) || task.LastErrorCode == downloadCancellationPending || task.OfflineStopPending {
+		err := s.requestPendingDownloadControl(actor, task.ID, false, request)
+		if errors.Is(err, errDownloadProviderIdentityChanged) {
+			if providerIdentityRetries >= 3 {
+				return appError("download_provider_identity_unstable", "下载器任务身份正在变化，请稍后重试", err)
+			}
+			return s.cancelPipeline(ctx, actor, id, request, providerIdentityRetries+1)
+		}
+		return err
 	}
 	providerCleanup, err := s.removeProviderTask(ctx, task, false)
 	if err != nil {
@@ -1170,6 +1410,9 @@ func (s *DownloadService) cancelPipeline(ctx context.Context, actor Actor, id st
 		// retries provider-first cleanup against the newly discovered identity.
 		if strings.TrimSpace(task.ProviderTaskID) != cleanedProviderTaskID {
 			return errDownloadProviderIdentityChanged
+		}
+		if downloadSubmissionUnconfirmed(task) {
+			return pendingDownloadSubmissionControl()
 		}
 		var downloadJob models.Job
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&downloadJob, "id = ?", task.JobID).Error; err != nil {
@@ -1249,6 +1492,9 @@ func (s *DownloadService) cancelPipeline(ctx context.Context, actor Actor, id st
 		if err := syncFailedFollowClaims(tx, task.ID, now); err != nil {
 			return err
 		}
+		if err := releaseDownloadAdmissionTx(tx, task, now); err != nil {
+			return err
+		}
 		return s.audit.Record(tx, &actor.User.ID, "download.pipeline_cancel", "download_task", task.ID, "success", map[string]any{"provider_cleanup": providerCleanup}, request)
 	})
 	if errors.Is(err, errDownloadProviderIdentityChanged) {
@@ -1307,7 +1553,13 @@ func (s *DownloadService) preflightCompletedHistoryDelete(taskID string) error {
 }
 
 func (s *DownloadService) removeProviderTask(ctx context.Context, task models.DownloadTask, deleteData bool) (string, error) {
+	if deleteData && task.OfflineCompletionMode == downloadpkg.OfflineCompletionRequiredFiles {
+		return "", appError(CodeQueueStateConflict, "原下载只确认了所需文件范围，不能据此删除整包云端输出", nil)
+	}
 	if strings.TrimSpace(task.ProviderTaskID) == "" {
+		if downloadSubmissionUnconfirmed(task) {
+			return "", pendingDownloadSubmissionControl()
+		}
 		if !deleteData {
 			return "not_submitted", nil
 		}
@@ -1322,7 +1574,7 @@ func (s *DownloadService) removeProviderTask(ctx context.Context, task models.Do
 	if task.DownloaderID == nil {
 		return "", appError(CodeDownloaderUnavailable, "原下载器配置已不存在，无法确认删除下载器任务", nil)
 	}
-	_, client, err := s.downloader.client(*task.DownloaderID)
+	client, err := s.downloader.clientForDownloadTask(ctx, task)
 	if err != nil {
 		return "", appError(CodeDownloaderUnavailable, "无法连接原下载器，本地任务记录已保留", nil)
 	}
@@ -1336,6 +1588,29 @@ func (s *DownloadService) removeProviderTask(ctx context.Context, task models.Do
 		return "task_and_data_deleted", nil
 	}
 	return "task_deleted_data_retained", nil
+}
+
+// A missing provider identity is not proof that an entered submission did not
+// commit. Keep the original task/episode reservation until its existing recovery
+// path establishes an identity or a definitive rejection. This applies to every
+// executor; queued work that has not entered Submit remains cancellable.
+func downloadSubmissionUnconfirmed(task models.DownloadTask) bool {
+	if strings.TrimSpace(task.ProviderTaskID) != "" {
+		return false
+	}
+	if task.Phase == models.DownloadTaskStatusSubmitting {
+		return true
+	}
+	switch task.LastErrorCode {
+	case "downloader_submission_unconfirmed", "downloader_submit_unknown", "downloader_selection_result_unknown", "downloader_share_result_unknown":
+		return true
+	}
+	return false
+}
+
+func pendingDownloadSubmissionControl() error {
+	const code = "downloader_submission_unconfirmed"
+	return appError(code, "原下载提交结果尚未确认，已保留原任务及集数占用；请待原任务核对后重试控制操作", downloadpkg.Error(code, true, nil))
 }
 
 // deleteCompletedHistoryRecord removes durable pipeline history after the
@@ -1419,6 +1694,9 @@ func (s *DownloadService) deleteCompletedHistoryRecord(actor Actor, taskID, prov
 			}
 			deletedJobs = append(deletedJobs, seedingJob)
 		}
+		if err := releaseDownloadAdmissionTx(tx, task, time.Now().UTC()); err != nil {
+			return err
+		}
 		if err := tx.Delete(&task).Error; err != nil {
 			return err
 		}
@@ -1455,6 +1733,13 @@ func (s *DownloadService) finalizeInterrupt(jobID, action string) error {
 		}
 		return err
 	}
+	var job models.Job
+	if err := s.db.First(&job, "id = ?", jobID).Error; err != nil {
+		return err
+	}
+	if _, pending, err := pendingDownloadControlTask(s.db, job); err != nil || pending {
+		return err
+	}
 	now := time.Now().UTC()
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&task).Updates(map[string]any{"phase": models.DownloadTaskStatusCancelled, "last_error_code": "", "last_error_message": "", "finished_at": now, "updated_at": now}).Error; err != nil {
@@ -1483,6 +1768,9 @@ func (s *DownloadService) deleteLocalRecord(taskID, jobID string, actorID *uint,
 		if err := s.audit.Record(tx, actorID, action, "download_task", taskID, "success", map[string]any{"provider_cleanup": providerCleanup}, request); err != nil {
 			return err
 		}
+		if err := releaseDownloadAdmissionTx(tx, task, time.Now().UTC()); err != nil {
+			return err
+		}
 		if err := tx.Delete(&task).Error; err != nil {
 			return err
 		}
@@ -1505,8 +1793,16 @@ func downloadTaskNotFound(err error) error {
 func normalizeDownloadSource(input DownloadSourceInput, requestedName string) (downloadSourceEnvelope, string, error) {
 	kind := strings.ToLower(strings.TrimSpace(input.Kind))
 	source := downloadSourceEnvelope{Kind: kind}
+	if input.offlineRequired != nil {
+		plan := *input.offlineRequired
+		plan.Files = append([]downloadpkg.OfflineRequiredFile(nil), plan.Files...)
+		if _, err := plan.Digest(); err != nil {
+			return source, "", appError(CodeDownloadSourceInvalid, "离线所需内容意图无效", err)
+		}
+		source.OfflineRequired = &plan
+	}
 	if input.ShareSelection != nil {
-		if kind != downloadpkg.SourcePan115Share {
+		if !isCloudShareSource(kind) {
 			return source, "", appError(CodeDownloadSourceInvalid, "文件选择只适用于分享转存", nil)
 		}
 		raw, err := cloud.EncodeSelectedShareSource(input.URL, *input.ShareSelection)
@@ -1545,6 +1841,12 @@ func normalizeDownloadSource(input DownloadSourceInput, requestedName string) (d
 			return source, "", appError(CodeDownloadSourceInvalid, "115 分享链接无效", err)
 		}
 		source.URL = raw
+	case downloadpkg.SourceQuarkShare:
+		normalized, _, err := quark.NormalizeShareLink(input.URL, "")
+		if err != nil {
+			return source, "", appError(CodeDownloadSourceInvalid, "夸克分享链接无效", nil)
+		}
+		source.URL = normalized
 	case downloadpkg.SourceTorrent:
 		filename := filepath.Base(strings.ReplaceAll(strings.TrimSpace(input.Filename), "\\", "/"))
 		if len(input.Torrent) == 0 || len(input.Torrent) > downloadpkg.MaxTorrentBytes || !strings.EqualFold(filepath.Ext(filename), ".torrent") || input.Torrent[0] != 'd' {
@@ -1555,9 +1857,30 @@ func normalizeDownloadSource(input DownloadSourceInput, requestedName string) (d
 	default:
 		return source, "", appError(CodeDownloadSourceInvalid, "请选择下载来源类型", nil)
 	}
+	if input.ContentSelection != nil {
+		selection := *input.ContentSelection
+		selection.Files = append([]resourcecontent.SelectedFile(nil), selection.Files...)
+		source.ContentSelection = &selection
+		source.Torrent = append([]byte(nil), input.Torrent...)
+		if _, err := downloadpkg.ValidateContentSource(downloadpkg.Source{Kind: source.Kind, URL: source.URL, Torrent: source.Torrent, ContentSelection: source.ContentSelection}); err != nil {
+			return source, "", appError(CodeDownloadSourceInvalid, "精确文件选择与原种子不一致，未提交下载", err)
+		}
+		source.SelectionMode = "files"
+		if input.AllFilesVerified {
+			candidate := downloadpkg.Source{Kind: source.Kind, URL: source.URL, Torrent: source.Torrent, ContentSelection: source.ContentSelection, AllFilesVerified: true}
+			if !downloadpkg.VerifiedAllSource(candidate) {
+				return downloadSourceEnvelope{}, "", appError(CodeDownloadSourceInvalid, "完整资源选择证明无效", nil)
+			}
+			source.SelectionMode = "verified_all"
+		}
+		source.ContentSelectionDigest, _ = selection.Digest()
+	}
 	fallbackName := "URL 下载"
 	if source.Kind == downloadpkg.SourcePan115Share {
 		fallbackName = "115 分享转存"
+	}
+	if source.Kind == downloadpkg.SourceQuarkShare {
+		fallbackName = "夸克分享转存"
 	}
 	name := strings.Join(strings.Fields(requestedName), " ")
 	if name == "" {
@@ -1586,8 +1909,24 @@ func normalizeDownloadDisplayName(requestedName, fallback string) (string, error
 
 func downloadSourcePurpose(id string) string { return "download-task:" + id + ":source" }
 
+// downloadProgressPercent projects the download stage only. Historical samples
+// may predate the adapter unit fix; the durable completed phase is authoritative.
+func downloadProgressPercent(record models.DownloadTask) *float64 {
+	if record.Phase == models.DownloadTaskStatusCompleted {
+		value := 100.0
+		return &value
+	}
+	return cloneFloat64(record.Progress)
+}
+
 func downloadTaskSummary(record models.DownloadTask, jobStatus string) DownloadTaskSummary {
-	return DownloadTaskSummary{ID: record.ID, JobID: record.JobID, OwnerID: record.OwnerID, DownloaderID: record.DownloaderID, DownloaderName: record.DownloaderName, ProviderType: record.ProviderType, DisplayName: record.DisplayName, JobStatus: jobStatus, ProviderStatus: record.ProviderStatus, Phase: record.Phase, Progress: record.Progress, BytesCompleted: record.BytesCompleted, BytesTotal: record.BytesTotal, DownloadSpeed: record.DownloadSpeed, UploadSpeed: record.UploadSpeed, ETASeconds: record.ETASeconds, LastSampledAt: record.LastSampledAt, LastErrorCode: record.LastErrorCode, LastErrorMessage: record.LastErrorMessage, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, FinishedAt: record.FinishedAt, ProfileID: record.ProfileID, ProfileRevision: record.ProfileRevision, ScrapeStatus: record.ScrapeStatus, ScrapeTitle: record.ScrapeTitle, ScrapeMediaType: record.ScrapeMediaType, ScrapeCategory: record.ScrapeCategory, ScrapeTMDBID: record.ScrapeTMDBID, ScrapeConfidence: record.ScrapeConfidence, ScrapeSeason: cloneInt(record.ScrapeSeason), ScrapeEpisode: cloneInt(record.ScrapeEpisode), IdentitySource: record.IdentitySource, IdentityStatus: record.IdentityStatus, IdentityLocked: record.IdentityLocked, IdentityRevision: record.IdentityRevision, ManifestFiles: record.ManifestFileCount, TargetLibraryID: record.TargetLibraryID, TargetLibraryName: record.TargetLibraryName, TransferMode: record.TransferMode, ConflictPolicy: record.ConflictPolicy, RouteKind: record.TransferRouteKind, ExecutionLocation: normalizeExecutionLocation(record.ExecutionLocation), NodeID: record.NodeID, NodeName: record.NodeName}
+	// Older queue exhaustion only finalized Job, leaving a submitting task and
+	// an obsolete automatic-retry message. Project that terminal fact too.
+	if jobStatus == models.JobStatusFailed && record.Phase != models.DownloadTaskStatusCancelled && record.Phase != models.DownloadTaskStatusCompleted {
+		record.Phase = models.DownloadTaskStatusFailed
+		record.LastErrorMessage = terminalDownloadFailureMessage(record.LastErrorCode, record.LastErrorMessage)
+	}
+	return DownloadTaskSummary{AcquisitionState: downloadAcquisitionState(record, jobStatus), OfflineStartedAt: record.OfflineStartedAt, OfflineDeadlineAt: record.OfflineDeadlineAt, OfflineReadyAt: record.OfflineReadyAt, OfflineStartProvenance: record.OfflineStartProvenance, ID: record.ID, JobID: record.JobID, OwnerID: record.OwnerID, DownloaderID: record.DownloaderID, DownloaderName: record.DownloaderName, ProviderType: record.ProviderType, DisplayName: record.DisplayName, JobStatus: jobStatus, ProviderStatus: record.ProviderStatus, Phase: record.Phase, ControlPending: record.OfflineStopPending || record.Phase == models.DownloadTaskStatusCancelled && record.LastErrorCode == downloadCancellationPending, Progress: downloadProgressPercent(record), BytesCompleted: record.BytesCompleted, BytesTotal: record.BytesTotal, DownloadSpeed: record.DownloadSpeed, UploadSpeed: record.UploadSpeed, ETASeconds: record.ETASeconds, LastSampledAt: record.LastSampledAt, LastErrorCode: record.LastErrorCode, LastErrorMessage: record.LastErrorMessage, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, FinishedAt: record.FinishedAt, ProfileID: record.ProfileID, ProfileRevision: record.ProfileRevision, ScrapeStatus: record.ScrapeStatus, ScrapeTitle: record.ScrapeTitle, ScrapeMediaType: record.ScrapeMediaType, ScrapeCategory: record.ScrapeCategory, ScrapeTMDBID: record.ScrapeTMDBID, ScrapeConfidence: record.ScrapeConfidence, ScrapeSeason: cloneInt(record.ScrapeSeason), ScrapeEpisode: cloneInt(record.ScrapeEpisode), IdentitySource: record.IdentitySource, IdentityStatus: record.IdentityStatus, IdentityLocked: record.IdentityLocked, IdentityRevision: record.IdentityRevision, ManifestFiles: record.ManifestFileCount, TargetLibraryID: record.TargetLibraryID, TargetLibraryName: record.TargetLibraryName, TransferMode: record.TransferMode, ConflictPolicy: record.ConflictPolicy, RouteKind: record.TransferRouteKind, ExecutionLocation: normalizeExecutionLocation(record.ExecutionLocation), NodeID: record.NodeID, NodeName: record.NodeName}
 }
 
 func requestedTargetID(value *uint) uint {
@@ -1610,17 +1949,46 @@ func NewDownloadWorker(service *DownloadService) *DownloadWorker {
 	return &DownloadWorker{service: service, pollInterval: 2 * time.Second, reconnectInterval: 10 * time.Second, pan115PollInterval: pan115DownloadFallbackPollInterval, heartbeatInterval: pan115DownloadHeartbeatInterval, tagCleanupInterval: managedTagCleanupRetryInterval}
 }
 
-func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job ClaimedJob) WorkerResult {
+func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job ClaimedJob) (result WorkerResult) {
+	if ctx.Err() != nil {
+		return WorkerResult{}
+	}
+	started := time.Now()
+	var observedTask models.DownloadTask
+	defer func() {
+		if observedTask.ID != "" {
+			w.recordDownloadEnd(ctx, observedTask, started, result)
+		}
+	}()
+	if pending, pendingErr := w.pendingControl(ctx, job); pendingErr != nil {
+		return w.controlPendingResult(job.Job.PayloadJSON)
+	} else if pending != nil {
+		return *pending
+	}
 	if w.service != nil && w.service.pluginDownloads != nil {
 		var payload downloadJobPayload
 		if json.Unmarshal([]byte(job.Job.PayloadJSON), &payload) == nil && payload.DownloadTaskID != "" {
-			var provider struct{ ProviderType string }
+			var provider models.DownloadTask
 			if w.service.db.Model(&models.DownloadTask{}).Select("provider_type").First(&provider, "id = ?", payload.DownloadTaskID).Error == nil && provider.ProviderType == models.DownloaderTypePluginHTTP {
+				// The plugin executor owns its provider protocol; this wrapper only
+				// records the Server task lifecycle and its actual terminal state.
+				_ = w.service.db.First(&observedTask, "id = ?", payload.DownloadTaskID).Error
+				w.recordDownload(ctx, observedTask, "download.start", "start", "started", "开始执行插件下载任务，后续阶段以插件执行器确认的结果为准", nil)
 				return w.service.pluginDownloads.Run(ctx, runtime, job)
 			}
 		}
 	}
-	if recoveryTask, recovery, recoveryErr := w.completedRecognitionRecoveryTask(job); recoveryErr != nil {
+	recoveryTask, recovery, recoveryErr := w.completedRecognitionRecoveryTask(job)
+	observedTask = recoveryTask
+	ctx = serverlog.WithBusinessFields(ctx, downloadBusinessFields(observedTask))
+	var sourcePayload downloadJobPayload
+	if json.Unmarshal([]byte(job.Job.PayloadJSON), &sourcePayload) == nil && sourcePayload.SourceSiteID > 0 {
+		ctx = serverlog.WithBusinessFields(ctx, map[string]any{"site_id": sourcePayload.SourceSiteID})
+	}
+	if observedTask.ID != "" {
+		w.recordDownload(ctx, observedTask, "download.start", "start", "started", fmt.Sprintf("开始执行下载任务 %s，下载器：%s；先复核原任务状态", serverlog.BusinessDisplayName(observedTask.DisplayName), serverlog.BusinessDisplayName(observedTask.DownloaderName)), nil)
+	}
+	if recoveryErr != nil {
 		return w.failure(recoveryTask, recoveryErr)
 	} else if recovery {
 		if recoveryTask.Phase == models.DownloadTaskStatusCancelled {
@@ -1644,16 +2012,24 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		}
 		return w.runCompletedRecognitionRecovery(ctx, runtime, recoveryTask, manifest)
 	}
-	started := time.Now()
 	task, downloaderRecord, client, source, savePath, err := w.load(ctx, job)
+	if task.ID != "" {
+		observedTask = task
+	}
 	if err != nil {
 		return w.failure(task, err)
 	}
 	if task.Phase == models.DownloadTaskStatusCancelled {
 		return WorkerResult{}
 	}
+	if err := w.recoverOfflinePolicy(ctx, job, &task, downloaderRecord, client, source); err != nil {
+		return w.failure(task, err)
+	}
+	if task.OfflineSettledAt != nil && task.OfflineReadyAt == nil {
+		return WorkerResult{ErrorCode: firstNonEmpty(task.LastErrorCode, "offline_submission_not_accepted"), ErrorMessage: firstNonEmpty(task.LastErrorMessage, "原云端获取已结束，请重新选择资源后提交")}
+	}
+	ctx = w.offlineDispatchContext(ctx, job, &task)
 	operation := downloadOperation(downloaderRecord.Type, task.SourceOrigin)
-	operation.Event(w.service.log.Info()).Str("task_id", task.ID).Str("downloader_id", downloaderRecord.ID).Str("provider_type", downloaderRecord.Type).Msg(operation.Message("开始执行"))
 	if isCompletedRecognitionRecovery(task) {
 		manifestClient, ok := client.(downloadpkg.ManifestClient)
 		if !ok {
@@ -1671,7 +2047,7 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 	if err := w.resetFailedPan115ForExplicitRetry(ctx, &task, client, downloaderRecord.Type); err != nil {
 		return w.failure(task, err)
 	}
-	if task.Phase == models.DownloadTaskStatusPaused && task.ProviderTaskID != "" {
+	if task.Phase == models.DownloadTaskStatusPaused && task.ProviderTaskID != "" && (source.ContentSelection == nil || task.ScrapeStatus == "classified" || task.ScrapeStatus == "fallback_unrecognized") {
 		resumer, ok := client.(downloadpkg.Resumer)
 		if !ok {
 			return w.failure(task, downloadpkg.Error("downloader_resume_unsupported", false, nil))
@@ -1681,7 +2057,7 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		}
 	}
 	if task.ProviderTaskID == "" {
-		operation.Event(w.service.log.Info()).Str("task_id", task.ID).Str("downloader_id", downloaderRecord.ID).Msg(operation.Message("正在提交到下载器"))
+		w.recordDownload(ctx, task, "download.provider_submit", "submit", "started", fmt.Sprintf("准备将 %s 提交到下载器 %s；当前尚未取得下载器接受确认", serverlog.BusinessDisplayName(task.DisplayName), serverlog.BusinessDisplayName(task.DownloaderName)), nil)
 		active, persistErr := w.updateActiveTask(&task, map[string]any{"phase": models.DownloadTaskStatusSubmitting, "updated_at": time.Now().UTC()})
 		if persistErr != nil {
 			return WorkerResult{ErrorCode: "download_state_persist_failed", ErrorMessage: "下载任务状态保存失败"}
@@ -1691,8 +2067,43 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		}
 		task.Phase = models.DownloadTaskStatusSubmitting
 		metadataOnly := downloaderRecord.Type == models.DownloaderTypeQBittorrent && source.Kind == downloadpkg.SourceURL && strings.HasPrefix(strings.ToLower(strings.TrimSpace(source.URL)), "magnet:")
-		providerTask, err := client.Submit(ctx, downloadpkg.SubmitRequest{Source: source, SavePath: savePath, Tag: task.ProviderTag, MetadataOnly: metadataOnly, ProviderDirectoryID: task.StagingProviderDirectoryID})
+		var providerTask downloadpkg.Task
+		submitRequest := downloadpkg.SubmitRequest{Source: source, SavePath: savePath, Tag: task.ProviderTag, MetadataOnly: metadataOnly, ProviderDirectoryID: task.StagingProviderDirectoryID}
+		if task.OfflineClockState == "legacy_unavailable" || task.OfflineKind != "" && (task.OfflineStartedAt != nil || normalizeExecutionLocation(task.ExecutionLocation) == models.NodeLocationRemote && job.Job.AttemptCount > 1 && downloadSubmissionUnconfirmed(task)) {
+			resolver, ok := client.(downloadpkg.SubmissionReconciler)
+			if !ok {
+				return offlineClockWait(task)
+			}
+			providerTask, err = resolver.ReconcileSubmission(ctx, submitRequest)
+		} else {
+			providerTask, err = client.Submit(ctx, submitRequest)
+		}
 		if err != nil {
+			if task.OfflineKind != "" && downloadpkg.DefiniteSubmissionNonAcceptance(err) {
+				if settleErr := w.settleOfflineNonAcceptance(ctx, job, &task); settleErr != nil {
+					return w.telemetryPersistenceFailure(task, task.ProviderTaskID, settleErr)
+				}
+			}
+			if diagnostic, ok := downloadpkg.FailureDiagnosticFromError(err); ok {
+				code, retryable := downloadpkg.ErrorInfo(err)
+				outcome := "failed"
+				if retryable {
+					outcome = "waiting"
+				}
+				if code == "downloader_share_result_unknown" || code == "downloader_selection_result_unknown" || code == "downloader_submit_unknown" {
+					outcome = "uncertain"
+				}
+				fields := map[string]any{"error_code": code, "phase": diagnostic.Stage}
+				if diagnostic.ProviderCode != "" {
+					fields["reason"] = diagnostic.ProviderCode
+				}
+				if diagnostic.Timeout {
+					fields["action"] = "request_timeout"
+				} else if diagnostic.Canceled {
+					fields["action"] = "request_canceled"
+				}
+				w.recordDownload(ctx, task, "download.provider_submit_failed", diagnostic.Stage, outcome, downloadFailureDescription(err, code, retryable), fields)
+			}
 			return w.failure(task, err)
 		}
 		if providerTask.ID == "" {
@@ -1714,7 +2125,12 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 			}
 			return WorkerResult{}
 		}
-		operation.Event(w.service.log.Info()).Str("task_id", task.ID).Str("downloader_id", downloaderRecord.ID).Str("provider_status", providerTask.Status).Msg(operation.Message("已提交到下载器"))
+		if _, observeErr := w.observeOffline(ctx, job, &task, providerTask); observeErr != nil {
+			return w.failure(task, observeErr)
+		}
+		w.recordDownload(ctx, task, "download.provider_accepted", "submit", "accepted", "下载器已返回任务身份并完成持久保存；继续跟踪原任务，尚未确认下载完成", nil)
+	} else {
+		w.recordDownload(ctx, task, "download.provider_reused", "tracking", "reused", "已有持久保存的下载器任务身份，继续核对原任务状态，本次不重新提交下载", nil)
 	}
 	if metadataClient, ok := client.(downloadpkg.MetadataClient); ok && task.ScrapeStatus != "classified" && task.ScrapeStatus != "fallback_unrecognized" {
 		result := w.prepareClassification(ctx, runtime, &task, metadataClient, savePath)
@@ -1722,14 +2138,22 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 			return *result
 		}
 	}
-	connectionID, eventDriven := w.pan115ConnectionID(ctx, downloaderRecord)
-	var eventGeneration uint64
-	if eventDriven {
-		eventGeneration, _ = w.service.providerEvents.snapshot(connectionID)
-	}
+	_, eventDriven := w.pan115ConnectionID(ctx, downloaderRecord)
 	var nextTagCleanupAt time.Time
 	for {
 		providerTask, err := client.Get(ctx, task.ProviderTaskID)
+		if err != nil && task.OfflineKind != "" && (downloadpkg.DefiniteSubmissionNonAcceptance(err) || downloadpkg.OfflineTerminalFailure(err)) {
+			var settleErr error
+			if downloadpkg.DefiniteSubmissionNonAcceptance(err) {
+				settleErr = w.settleOfflineNonAcceptance(ctx, job, &task)
+			} else {
+				settleErr = w.settleOfflineTerminalFailureOwned(ctx, &job, &task)
+			}
+			if settleErr != nil {
+				return w.telemetryPersistenceFailure(task, task.ProviderTaskID, settleErr)
+			}
+			return w.failure(task, err)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return WorkerResult{}
@@ -1737,18 +2161,15 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 			if code, _ := downloadpkg.ErrorInfo(err); code == "downloader_task_not_found" && strings.HasPrefix(task.ProviderTaskID, "tag:") {
 				return w.failureRetryable(task, err)
 			}
-			if code, retryable := downloadpkg.ErrorInfo(err); retryable && downloaderRecord.Type == models.DownloaderTypeQBittorrent && isEstablishedProviderTask(task.ProviderTaskID) {
+			if code, retryable := downloadpkg.ErrorInfo(err); retryable && isEstablishedProviderTask(task.ProviderTaskID) {
 				message := qBittorrentReconnectMessage(code)
 				if task.LastErrorCode != code || task.LastErrorMessage != message || task.ProviderStatus != "unavailable" {
 					if persistErr := w.markProviderReconnectWait(&task, code, message); persistErr != nil {
 						return WorkerResult{ErrorCode: "download_state_persist_failed", ErrorMessage: "下载器连接状态保存失败"}
 					}
-					operation.Event(w.service.log.Warn()).Str("task_id", task.ID).Str("error_code", code).Msg(operation.Message("连接暂时不可用，保留原任务并等待恢复"))
+					w.recordDownload(ctx, task, "download.reconnect_wait", "tracking", "waiting", "下载器连接暂时不可用，保留原任务等待连接恢复，不重复提交下载", map[string]any{"error_code": code})
 				}
-				if waitErr := w.waitForProviderReconnect(ctx); waitErr != nil {
-					return WorkerResult{}
-				}
-				continue
+				return w.observationResult(task, w.reconnectInterval)
 			}
 			return w.failure(task, err)
 		}
@@ -1756,6 +2177,7 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		if providerTask.ID != "" && providerTask.ID != task.ProviderTaskID {
 			task.ProviderTaskID = providerTask.ID
 		}
+		wasUnavailable := task.ProviderStatus == "unavailable"
 		if err := w.persistTrackedTelemetry(ctx, job, &task, providerTask); err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return WorkerResult{}
@@ -1764,6 +2186,9 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 				return WorkerResult{ErrorCode: CodeQueueLeaseInvalid, ErrorMessage: "下载跟踪租约已失效，旧执行器已停止写入"}
 			}
 			return w.telemetryPersistenceFailure(task, durableProviderID, err)
+		}
+		if wasUnavailable {
+			w.recordDownload(ctx, task, "download.reconnected", "tracking", "confirmed", "下载器连接已恢复，已重新取得原任务状态，继续跟踪原下载", nil)
 		}
 		if task.ProviderTag != "" && (nextTagCleanupAt.IsZero() || !time.Now().Before(nextTagCleanupAt)) {
 			if cleanupErr := w.service.cleanupManagedProviderTag(ctx, &task, client); cleanupErr != nil {
@@ -1790,18 +2215,64 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 			}
 			return w.telemetryPersistenceFailure(task, task.ProviderTaskID, err)
 		}
-		if providerTask.Completed {
-			operation.Event(w.service.log.Info()).Str("task_id", task.ID).Str("downloader_id", downloaderRecord.ID).Msg(operation.Message("下载器已报告完成，开始复核文件清单"))
+		goalReady, offlineErr := w.observeOffline(ctx, job, &task, providerTask)
+		if offlineErr != nil {
+			return w.failure(task, offlineErr)
+		}
+		if task.OfflineKind != "" && task.OfflineReadyAt == nil {
+			expired, expiryErr := w.service.expireOfflineTask(ctx, task, &job)
+			if expiryErr != nil {
+				return w.failure(task, expiryErr)
+			}
+			if expired {
+				return w.controlPendingResult(job.Job.PayloadJSON)
+			}
+			if task.OfflineStartedAt == nil && !offlineDispatchWaiting(providerTask.Status) {
+				return offlineClockWait(task)
+			}
+		}
+		if task.OfflineStopPending && task.OfflineReadyAt != nil {
+			_ = w.stopOfflineExtras(ctx, &task, client)
+		}
+		requiredManifest := (*downloadpkg.Manifest)(nil)
+		if goalReady && providerTask.Offline != nil && providerTask.Offline.CompletionMode == downloadpkg.OfflineCompletionRequiredFiles && normalizeExecutionLocation(task.ExecutionLocation) == models.NodeLocationServer {
+			requiredManifest = providerTask.Offline.ReadyManifest
+			providerTask.Completed = requiredManifest != nil
+		}
+		if providerTask.Completed && (task.OfflineKind == "" || task.OfflineReadyAt != nil) {
+			if task.OfflineKind == "" {
+				if err := w.service.releaseDownloadAdmission(task); err != nil {
+					return w.telemetryPersistenceFailure(task, task.ProviderTaskID, err)
+				}
+			}
+			active, persistErr := w.updateActiveTask(&task, map[string]any{"phase": models.DownloadTaskStatusVerifying, "scrape_status": "completed_unverified", "updated_at": time.Now().UTC()})
+			if persistErr != nil {
+				return w.telemetryPersistenceFailure(task, task.ProviderTaskID, persistErr)
+			}
+			if !active {
+				return WorkerResult{}
+			}
+			task.Phase, task.ScrapeStatus = models.DownloadTaskStatusVerifying, "completed_unverified"
+			w.recordDownload(ctx, task, "download.provider_completed", "verify", "confirmed", "下载器已报告完成；开始复核真实文件清单及媒体身份，此时尚未确认入库", nil)
 			var completedManifest *downloadpkg.Manifest
 			var completedSourceManifest *downloadpkg.Manifest
 			if manifestClient, ok := client.(downloadpkg.ManifestClient); ok {
 				_, _ = w.updateActiveTask(&task, map[string]any{"phase": models.DownloadTaskStatusVerifying, "updated_at": time.Now().UTC()})
-				manifest, manifestErr := manifestClient.Manifest(ctx, task.ProviderTaskID)
+				var manifest downloadpkg.Manifest
+				var manifestErr error
+				if requiredManifest != nil {
+					manifest = *requiredManifest
+				} else {
+					manifest, manifestErr = manifestClient.Manifest(ctx, task.ProviderTaskID)
+				}
 				if manifestErr != nil {
 					if _, retryable := downloadpkg.ErrorInfo(manifestErr); retryable {
 						return w.failureRetryable(task, manifestErr)
 					}
-					_, _ = w.updateActiveTask(&task, map[string]any{"scrape_status": "completed_unverified", "last_error_code": "downloader_manifest_invalid", "last_error_message": "下载完成，但文件清单复核失败", "updated_at": time.Now().UTC()})
+					if task.TargetLibraryID != nil {
+						return w.failure(task, manifestErr)
+					}
+					_, _ = w.updateActiveTask(&task, map[string]any{"last_error_code": "downloader_manifest_invalid", "last_error_message": "下载完成，但文件清单复核失败", "updated_at": time.Now().UTC()})
 				} else if persistErr := w.persistCompletedManifest(&task, manifest); persistErr != nil {
 					return w.failure(task, persistErr)
 				} else if selectedManifest, verifyErr := w.verifyCompleted(ctx, &task, manifest); verifyErr != nil {
@@ -1835,10 +2306,14 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 			}
 			now := time.Now().UTC()
 			_, _ = w.updateActiveTask(&task, map[string]any{"phase": models.DownloadTaskStatusCompleted, "finished_at": now, "updated_at": now})
-			operation.Event(w.service.log.Info()).Str("task_id", task.ID).Str("downloader_id", downloaderRecord.ID).Bool("transfer_enqueued", task.TargetLibraryID != nil).Int64("duration_ms", time.Since(started).Milliseconds()).Msg(operation.Message("完成"))
 			return WorkerResult{}
 		}
 		if providerTask.Failed {
+			if task.OfflineKind == "" || providerTask.Offline != nil && providerTask.Offline.TerminalFailure {
+				if err := w.service.releaseDownloadAdmission(task); err != nil {
+					return w.telemetryPersistenceFailure(task, task.ProviderTaskID, err)
+				}
+			}
 			code := providerTask.ErrorCode
 			if code == "" {
 				code = "downloader_provider_failed"
@@ -1847,20 +2322,11 @@ func (w *DownloadWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 			operation.Event(w.service.log.Error()).Str("task_id", task.ID).Str("downloader_id", downloaderRecord.ID).Str("error_code", code).Int64("duration_ms", time.Since(started).Milliseconds()).Msg(operation.Message("下载器报告任务失败"))
 			return WorkerResult{ErrorCode: code, ErrorMessage: "下载器报告任务失败"}
 		}
+		interval := w.pollInterval
 		if eventDriven {
-			if err := w.waitForPan115Poll(ctx, runtime, connectionID, &eventGeneration, task.ID); err != nil {
-				if ctx.Err() != nil {
-					return WorkerResult{}
-				}
-				return WorkerResult{ErrorCode: CodeQueueLeaseInvalid, ErrorMessage: "下载任务租约已失效"}
-			}
-			continue
+			interval = w.pan115PollInterval
 		}
-		select {
-		case <-ctx.Done():
-			return WorkerResult{}
-		case <-time.After(w.pollInterval):
-		}
+		return w.observationResult(task, interval)
 	}
 }
 
@@ -1920,18 +2386,39 @@ func (w *DownloadWorker) completedRecognitionRecoveryTask(job ClaimedJob) (model
 	if err := w.service.db.First(&task, "id = ?", payload.DownloadTaskID).Error; err != nil {
 		return task, false, err
 	}
+	if job.Job.JobType != "download" || task.JobID != job.Job.ID || job.Job.OwnerID == nil || *job.Job.OwnerID != task.OwnerID {
+		return task, false, errDownloadIdentityChanged
+	}
 	return task, isCompletedRecognitionRecovery(task), nil
 }
 
+// Completion evidence is separate from successful metadata recognition. These
+// markers are written only after the provider completion/actual manifest path.
 func isCompletedRecognitionRecovery(task models.DownloadTask) bool {
-	hasSnapshot := strings.TrimSpace(task.CompletedManifestJSON) != "" && strings.TrimSpace(task.CompletedManifestJSON) != "{}"
-	return task.ScrapeStatus == "completed_unrecognized" && (hasSnapshot || task.ProviderTaskID != "") && task.TargetLibraryID != nil
+	switch task.ScrapeStatus {
+	case "completed_unverified", "completed_unrecognized", "completed_verified":
+	default:
+		return false
+	}
+	if task.TargetLibraryID == nil {
+		return task.OfflineReadyAt != nil && task.OfflineCompletionMode == downloadpkg.OfflineCompletionRequiredFiles && strings.TrimSpace(task.CompletedManifestJSON) != "" && strings.TrimSpace(task.CompletedManifestJSON) != "{}"
+	}
+	if task.ProviderTaskID != "" {
+		return true
+	}
+	_, exists, err := completedDownloadManifest(task.CompletedManifestJSON)
+	return exists && err == nil
+}
+
+func downloadCompletionPending(task models.DownloadTask) bool {
+	return task.Phase != models.DownloadTaskStatusCompleted && task.Phase != models.DownloadTaskStatusCancelled && isCompletedRecognitionRecovery(task)
 }
 
 func (w *DownloadWorker) completedRecognitionManifestClient(ctx context.Context, task models.DownloadTask) (downloadpkg.ManifestClient, error) {
 	if task.ProviderTaskID == "" || task.DownloaderID == nil {
 		return nil, appError("download_completion_manifest_unavailable", "已完成下载的文件清单不可用", nil)
 	}
+	ctx = withCompletedManifestRecovery(ctx)
 	_, client, _, err := w.taskDownloaderClient(ctx, &task)
 	if err != nil {
 		return nil, err
@@ -1944,6 +2431,24 @@ func (w *DownloadWorker) completedRecognitionManifestClient(ctx context.Context,
 }
 
 func (w *DownloadWorker) runCompletedRecognitionRecovery(ctx context.Context, runtime JobRuntime, task models.DownloadTask, manifest downloadpkg.Manifest) WorkerResult {
+	if err := runtime.Heartbeat(task.Progress, task.BytesCompleted, task.BytesTotal, nil, nil); err != nil {
+		return WorkerResult{ErrorCode: CodeQueueLeaseInvalid, ErrorMessage: "下载任务租约已失效"}
+	}
+	if ctx.Err() != nil {
+		return WorkerResult{}
+	}
+
+	if task.TargetLibraryID == nil {
+		if _, err := encodeCompletedDownloadManifest(manifest); err != nil {
+			return w.failure(task, err)
+		}
+		now := w.service.queue.clock.Now()
+		if _, err := w.updateActiveTask(&task, map[string]any{"phase": models.DownloadTaskStatusCompleted, "finished_at": now, "updated_at": now}); err != nil {
+			return w.failure(task, err)
+		}
+		return WorkerResult{}
+	}
+
 	if task.StagingCategory == "" && strings.TrimSpace(task.ScrapeCategory) != "" {
 		task.StagingCategory = task.ScrapeCategory
 		active, err := w.updateActiveTask(&task, map[string]any{"staging_category": task.StagingCategory, "updated_at": time.Now().UTC()})
@@ -1953,9 +2458,6 @@ func (w *DownloadWorker) runCompletedRecognitionRecovery(ctx context.Context, ru
 		if !active {
 			return WorkerResult{}
 		}
-	}
-	if err := runtime.Heartbeat(task.Progress, task.BytesCompleted, task.BytesTotal, nil, nil); err != nil {
-		return WorkerResult{ErrorCode: CodeQueueLeaseInvalid, ErrorMessage: "下载任务租约已失效"}
 	}
 	selected, err := w.verifyCompleted(ctx, &task, manifest)
 	if err != nil {
@@ -1981,7 +2483,7 @@ func (w *DownloadWorker) runCompletedRecognitionRecovery(ctx context.Context, ru
 	if !active {
 		return WorkerResult{}
 	}
-	serverlog.OperationDownloadClassification.Event(w.service.log.Info()).Str("task_id", task.ID).Int("manifest_files", len(manifest.Files)).Int("selected_files", len(selected.Files)).Msg(serverlog.OperationDownloadClassification.Message("已复用完成文件清单继续入库"))
+	w.recordDownload(ctx, task, "download.manifest_reused", "verify", "confirmed", "已复用原任务保存的完整文件清单并重新确认媒体，整理任务已接受；未重新下载，后续入库查看关联整理任务", map[string]any{"total_count": len(manifest.Files), "selected_count": len(selected.Files)})
 	return WorkerResult{}
 }
 
@@ -2049,7 +2551,7 @@ func completedDownloadManifest(raw string) (downloadpkg.Manifest, bool, error) {
 }
 
 func (w *DownloadWorker) resetFailedPan115ForExplicitRetry(ctx context.Context, task *models.DownloadTask, client downloadpkg.Client, providerType string) error {
-	if providerType != models.DownloaderTypePan115Offline || task.Phase != models.DownloadTaskStatusFailed || task.ProviderTaskID == "" {
+	if task.OfflineKind != "" || providerType != models.DownloaderTypePan115Offline || task.Phase != models.DownloadTaskStatusFailed || task.ProviderTaskID == "" {
 		return nil
 	}
 	providerTask, err := client.Get(ctx, task.ProviderTaskID)
@@ -2155,7 +2657,7 @@ func (w *DownloadWorker) waitForPan115Poll(ctx context.Context, runtime JobRunti
 
 func (w *DownloadWorker) prepareClassification(ctx context.Context, runtime JobRuntime, task *models.DownloadTask, client downloadpkg.MetadataClient, savePath string) *WorkerResult {
 	started := time.Now()
-	serverlog.OperationDownloadClassification.Event(w.service.log.Info()).Str("task_id", task.ID).Msg(serverlog.OperationDownloadClassification.Message("等待下载器元数据"))
+	w.recordDownload(ctx, *task, "download.metadata_wait", "metadata", "waiting", "等待下载器返回完整文件清单，取得可信媒体身份后再设置下载分类", nil)
 	for {
 		manifest, err := client.Manifest(ctx, task.ProviderTaskID)
 		if err != nil {
@@ -2164,11 +2666,19 @@ func (w *DownloadWorker) prepareClassification(ctx context.Context, runtime JobR
 				result := w.failureRetryable(*task, reconcileErr)
 				return &result
 			}
+			if code, retryable := downloadpkg.ErrorInfo(err); retryable && isEstablishedProviderTask(task.ProviderTaskID) {
+				if persistErr := w.markProviderReconnectWait(task, code, "下载器文件清单暂时不可用，保留原任务等待状态恢复"); persistErr != nil {
+					result := WorkerResult{ErrorCode: "download_state_persist_failed", ErrorMessage: "下载器连接状态保存失败"}
+					return &result
+				}
+				result := w.observationResult(*task, w.reconnectInterval)
+				return &result
+			}
 			result := w.failure(*task, err)
 			return &result
 		}
 		if manifest.Complete && len(manifest.Files) > 0 {
-			serverlog.OperationDownloadClassification.Event(w.service.log.Info()).Str("task_id", task.ID).Int("manifest_files", len(manifest.Files)).Msg(serverlog.OperationDownloadClassification.Message("文件清单已就绪，开始识别"))
+			w.recordDownload(ctx, *task, "download.metadata_ready", "metadata", "confirmed", fmt.Sprintf("下载器文件清单已就绪，共 %d 项，开始核对作品、季集与分类", len(manifest.Files)), map[string]any{"total_count": len(manifest.Files)})
 			if err := client.Pause(ctx, task.ProviderTaskID); err != nil {
 				result := w.failure(*task, err)
 				return &result
@@ -2199,7 +2709,7 @@ func (w *DownloadWorker) prepareClassification(ctx context.Context, runtime JobR
 					result := WorkerResult{ErrorCode: "download_state_persist_failed", ErrorMessage: "下载任务检查点保存失败"}
 					return &result
 				}
-				serverlog.OperationDownloadClassification.Event(w.service.log.Info()).Str("task_id", task.ID).Str("media_type", match.MediaType).Str("category", match.Category).Int("manifest_files", len(manifest.Files)).Int64("duration_ms", time.Since(started).Milliseconds()).Msg(serverlog.OperationDownloadClassification.Message("识别完成并已设置下载器分类"))
+				w.recordDownload(ctx, *task, "download.classified", "classification", "confirmed", fmt.Sprintf("识别为 %s，下载器分类 %s 已设置并恢复原任务；尚未移动或入库媒体", serverlog.BusinessDisplayName(match.Title), serverlog.BusinessDisplayName(match.Category)), map[string]any{"title": match.Title, "media_type": match.MediaType, "total_count": len(manifest.Files), "duration_ms": time.Since(started).Milliseconds()})
 				return nil
 			}
 			code := classificationFallbackCode(matchErr, match)
@@ -2209,7 +2719,7 @@ func (w *DownloadWorker) prepareClassification(ctx context.Context, runtime JobR
 				result := WorkerResult{ErrorCode: "download_state_persist_failed", ErrorMessage: "刮削降级结果保存失败"}
 				return &result
 			}
-			serverlog.OperationDownloadClassification.Event(w.service.log.Warn()).Str("task_id", task.ID).Str("reason_code", code).Str("credential_source", match.CredentialSource).Str("credential_kind", match.CredentialKind).Int("manifest_files", len(manifest.Files)).Int64("duration_ms", time.Since(started).Milliseconds()).Msg(serverlog.OperationDownloadClassification.Message("未达到可信阈值，已归入未识别分类"))
+			w.recordDownload(ctx, *task, "download.classification_unrecognized", "classification", "partial", "媒体身份未达到可信阈值，准备归入未识别分类；未把分类计划记为已完成入库", map[string]any{"reason": code, "total_count": len(manifest.Files), "duration_ms": time.Since(started).Milliseconds()})
 			if err := w.routeCategory(ctx, task, client, savePath, match.Category, "fallback_unrecognized", code, message); err != nil {
 				result := w.failure(*task, err)
 				return &result
@@ -2224,12 +2734,8 @@ func (w *DownloadWorker) prepareClassification(ctx context.Context, runtime JobR
 			result := WorkerResult{ErrorCode: CodeQueueLeaseInvalid, ErrorMessage: "下载任务租约已失效"}
 			return &result
 		}
-		select {
-		case <-ctx.Done():
-			result := WorkerResult{}
-			return &result
-		case <-time.After(w.pollInterval):
-		}
+		result := w.observationResult(*task, w.pollInterval)
+		return &result
 	}
 }
 
@@ -2282,15 +2788,14 @@ func (w *DownloadWorker) classify(ctx context.Context, task models.DownloadTask,
 	boundEpisode := cloneInt(task.RecognitionOverrideEpisode)
 	boundSource := mediaIdentitySourceManual
 	boundStatus := mediaIdentityStatusVerified
-	if boundTMDBID == nil && task.IdentityRevision > 0 && strings.TrimSpace(task.IdentitySnapshotJSON) != "" {
-		if identity, decodeErr := decodeMediaIdentity(task.IdentitySnapshotJSON); decodeErr == nil && identity.Revision == task.IdentityRevision && identity.TMDBID != nil && (identity.MediaType == "movie" || identity.MediaType == "tv") {
-			boundTMDBID = cloneInt64(identity.TMDBID)
-			boundMediaType = identity.MediaType
-			boundSeason = cloneInt(identity.Season)
-			boundEpisode = cloneInt(identity.Episode)
-			boundSource = firstNonEmpty(identity.Source, firstNonEmpty(task.IdentitySource, mediaIdentitySourceDirectID))
-			boundStatus = firstNonEmpty(identity.Status, firstNonEmpty(task.IdentityStatus, mediaIdentityStatusProvisional))
-		}
+	if identity, identityErr := downloadCanonicalIdentityBinding(task); identityErr != nil {
+		return result, identityErr
+	} else if identity != nil {
+		boundTMDBID = cloneInt64(&identity.TMDBID)
+		boundMediaType = identity.MediaType
+		boundSeason = cloneInt(identity.Season)
+		boundEpisode = cloneInt(identity.Episode)
+		boundSource, boundStatus = identity.Source, identity.Status
 	}
 	// v48 could recover the legacy identity columns without materializing the
 	// versioned JSON snapshot. Treat a previously selected automatic TMDB item
@@ -2364,12 +2869,23 @@ func (w *DownloadWorker) classify(ctx context.Context, task models.DownloadTask,
 }
 
 func (w *DownloadWorker) persistScrape(task *models.DownloadTask, match scrapeMatch, status string, files int) error {
+	return w.persistScrapeIdentity(task, *task, match, status, files)
+}
+
+// identityTask may differ only for a proven legacy Follow lock correction.
+// task retains the observed database identity until its compare-and-swap wins.
+func (w *DownloadWorker) persistScrapeIdentity(task *models.DownloadTask, identityTask models.DownloadTask, match scrapeMatch, status string, files int) error {
 	updates := map[string]any{"scrape_status": status, "scrape_title": safeLabel(match.Title, 256), "scrape_media_type": safeLabel(match.MediaType, 16), "scrape_category": safeLabel(match.Category, 128), "scrape_tmdb_id": match.TMDBID, "scrape_confidence": match.Confidence, "scrape_year": match.Year, "scrape_season": match.Season, "scrape_episode": match.Episode, "manifest_file_count": files, "last_error_code": "", "last_error_message": "", "updated_at": time.Now().UTC()}
 	identitySource := firstNonEmpty(match.IdentitySource, mediaIdentitySourceAutomatic)
 	identityStatus := firstNonEmpty(match.IdentityStatus, mediaIdentityStatusVerified)
-	identityLocked := task.IdentityLocked || task.RecognitionOverrideTMDBID != nil
+	identityLocked := identityTask.IdentityLocked
+	if identityTask.IdentitySource == "" && identityTask.RecognitionOverrideTMDBID != nil {
+		// Pre-versioned manual overrides retain their historical meaning. A
+		// versioned direct/automatic identity never derives a lock from this ID.
+		identityLocked = true
+	}
 	if identityLocked {
-		identitySource = firstNonEmpty(task.IdentitySource, firstNonEmpty(match.IdentitySource, mediaIdentitySourceManual))
+		identitySource = firstNonEmpty(identityTask.IdentitySource, firstNonEmpty(match.IdentitySource, mediaIdentitySourceManual))
 		identityStatus = mediaIdentityStatusVerified
 	} else if match.TMDBID == nil {
 		identitySource, identityStatus = mediaIdentitySourceLocalProvisional, mediaIdentityStatusLocalProvisional
@@ -2390,12 +2906,12 @@ func (w *DownloadWorker) persistScrape(task *models.DownloadTask, match scrapeMa
 	}
 	updates["identity_source"], updates["identity_status"], updates["identity_locked"] = identitySource, identityStatus, identityLocked
 	updates["identity_revision"], updates["identity_snapshot_json"] = revision, snapshotJSON
-	active, err := w.updateActiveTask(task, updates)
+	active, err := w.persistDownloadIdentity(task, identityTask, updates)
 	if err != nil {
 		return err
 	}
 	if !active {
-		return context.Canceled
+		return errDownloadIdentityChanged
 	}
 	task.ScrapeStatus = status
 	task.ScrapeTitle = safeLabel(match.Title, 256)
@@ -2414,6 +2930,24 @@ func (w *DownloadWorker) persistScrape(task *models.DownloadTask, match scrapeMa
 }
 
 func (w *DownloadWorker) routeCategory(ctx context.Context, task *models.DownloadTask, client downloadpkg.MetadataClient, savePath, category, scrapeStatus, errorCode, errorMessage string) error {
+	if task.BTSelectionGroupID != "" {
+		// A shared source workspace cannot be relocated by any one reference's
+		// target library/profile. Classification remains per reference.
+		if !providerPathsEqual(task.StagingAbsolutePath, savePath) {
+			return downloadpkg.Error("downloader_selection_group_workspace_conflict", false, nil)
+		}
+		if err := client.Resume(ctx, task.ProviderTaskID); err != nil {
+			return err
+		}
+		active, err := w.updateActiveTask(task, map[string]any{"phase": models.DownloadTaskStatusDownloading, "scrape_status": scrapeStatus, "scrape_category": category, "staging_category": ".", "last_error_code": safeLabel(errorCode, 96), "last_error_message": safeLabel(errorMessage, 512), "updated_at": time.Now().UTC()})
+		if !active && err == nil {
+			return context.Canceled
+		}
+		task.ScrapeStatus = scrapeStatus
+		task.ScrapeCategory = category
+		task.StagingCategory = "."
+		return err
+	}
 	category = strings.Join(strings.Fields(category), " ")
 	if category == "" || len([]rune(category)) > 128 || strings.ContainsAny(category, `/\\:\r\n`) {
 		return downloadpkg.Error("downloader_category_invalid", false, nil)
@@ -2565,17 +3099,39 @@ func (w *DownloadWorker) verifyCompleted(ctx context.Context, task *models.Downl
 	if err := w.validateSelectedShareManifest(*task, manifest); err != nil {
 		return downloadpkg.Manifest{}, err
 	}
-	match, err := w.classify(ctx, *task, manifest)
+	identityTask, identityErr := completedDownloadIdentity(w.service.db.WithContext(ctx), *task, manifest)
+	if identityErr != nil {
+		return downloadpkg.Manifest{}, identityErr
+	}
+	match, err := w.classify(ctx, identityTask, manifest)
+	if errors.Is(err, errDownloadIdentityInvalid) {
+		return downloadpkg.Manifest{}, err
+	}
 	if err != nil || !match.Confident {
+		if identityTask.IdentityLocked != task.IdentityLocked {
+			reason := "metadata_incomplete"
+			if err != nil {
+				reason = "metadata_unavailable"
+			}
+			return downloadpkg.Manifest{}, invalidDownloadIdentityReason("exact_id", reason)
+		}
 		code := classificationFallbackCode(err, match)
 		if persistErr := w.persistScrape(task, match, "completed_unrecognized", len(manifest.Files)); persistErr != nil {
 			return downloadpkg.Manifest{}, appError("download_state_persist_failed", "完成后刮削结果保存失败", persistErr)
 		}
-		serverlog.OperationDownloadClassification.Event(w.service.log.Warn()).Str("task_id", task.ID).Str("reason_code", code).Str("credential_source", match.CredentialSource).Str("credential_kind", match.CredentialKind).Int("manifest_files", len(manifest.Files)).Msg(serverlog.OperationDownloadClassification.Message("下载包未识别，已阻止自动入库"))
-		return downloadpkg.Manifest{}, appError(CodeTransferMediaUnrecognized, "下载已完成，但媒体未识别，未自动入库；请修正识别条件后重试", nil)
+		message := downloadFailureMessage(CodeTransferMediaUnrecognized, false)
+		switch code {
+		case tmdb.ErrorNetworkUnavailable, CodeTMDBUnavailable, tmdb.ErrorNoMatch, tmdb.ErrorAuthFailed, mediaRecognitionCredentialMissing, CodeTMDBTokenInvalid, mediaRecognitionLowConfidence:
+			message = downloadFailureMessage(code, false)
+		}
+		w.recordDownload(ctx, *task, "download.manifest_unrecognized", "verify", "failed", message, map[string]any{"reason": code, "total_count": len(manifest.Files)})
+		return downloadpkg.Manifest{}, appError(CodeTransferMediaUnrecognized, message, err)
 	}
 	selected, err := selectDownloadPackageManifest(manifest, match.MediaType)
 	if err != nil {
+		if identityTask.IdentityLocked != task.IdentityLocked {
+			return downloadpkg.Manifest{}, invalidDownloadIdentityReason("package_select", "selected_package_invalid")
+		}
 		status := "completed_unrecognized"
 		if errors.Is(err, errPackageEpisodeUnrecognized) {
 			status = "completed_verified"
@@ -2588,10 +3144,13 @@ func (w *DownloadWorker) verifyCompleted(ctx context.Context, task *models.Downl
 		}
 		return downloadpkg.Manifest{}, appError(CodeTransferMediaUnrecognized, "下载已完成，但没有找到可信主媒体，未自动入库", nil)
 	}
-	if err := w.persistScrape(task, match, "completed_verified", len(selected.Files)); err != nil {
+	if err := w.persistScrapeIdentity(task, identityTask, match, "completed_verified", len(selected.Files)); err != nil {
+		if errors.Is(err, errDownloadIdentityInvalid) || errors.Is(err, errDownloadIdentityChanged) {
+			return downloadpkg.Manifest{}, err
+		}
 		return downloadpkg.Manifest{}, appError("download_state_persist_failed", "完成后刮削结果保存失败", err)
 	}
-	serverlog.OperationDownloadClassification.Event(w.service.log.Info()).Str("task_id", task.ID).Str("media_type", match.MediaType).Int("manifest_files", len(manifest.Files)).Int("selected_files", len(selected.Files)).Int("excluded_files", len(manifest.Files)-len(selected.Files)).Msg(serverlog.OperationDownloadClassification.Message("下载包识别完成，已生成安全入库清单"))
+	w.recordDownload(ctx, *task, "download.manifest_verified", "verify", "confirmed", fmt.Sprintf("下载包识别为 %s；完整清单 %d 项，选择可入库媒体及附属文件 %d 项，排除 %d 项；尚未执行移动或重命名", serverlog.BusinessDisplayName(match.Title), len(manifest.Files), len(selected.Files), len(manifest.Files)-len(selected.Files)), map[string]any{"title": match.Title, "media_type": match.MediaType, "total_count": len(manifest.Files), "selected_count": len(selected.Files), "rejected_count": len(manifest.Files) - len(selected.Files)})
 	return selected, nil
 }
 
@@ -2603,12 +3162,36 @@ func (w *DownloadWorker) Interrupt(ctx context.Context, job ClaimedJob, action s
 	if task.ProviderType == models.DownloaderTypePluginHTTP && w.service.pluginDownloads != nil {
 		return w.service.pluginDownloads.Interrupt(ctx, job, action)
 	}
+	if action != "cancel" && task.LastErrorCode == downloadCancellationPending || task.OfflineStopPending {
+		return appError(CodeQueueStateConflict, "原云端操作正在取消收尾", nil)
+	}
 	if task.ProviderTaskID == "" {
+		if action == "cancel" && (downloadSubmissionUnconfirmed(task) || downloadPreparationNeedsControl(task) || task.LastErrorCode == downloadCancellationPending) {
+			return w.service.db.Transaction(func(tx *gorm.DB) error {
+				var fresh models.Job
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&fresh, "id = ?", job.Job.ID).Error; err != nil {
+					return err
+				}
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&task, "job_id = ?", fresh.ID).Error; err != nil {
+					return err
+				}
+				return savePendingDownloadControlTx(tx, &task, &fresh, false, task.OwnerID, time.Now().UTC())
+			})
+		}
+		if downloadSubmissionUnconfirmed(task) {
+			return pendingDownloadSubmissionControl()
+		}
 		updates := map[string]any{"phase": map[string]string{"pause": models.DownloadTaskStatusPaused, "cancel": models.DownloadTaskStatusCancelled}[action], "updated_at": time.Now().UTC()}
 		if action == "cancel" {
 			updates["last_error_code"], updates["last_error_message"], updates["scrape_status"] = "", "", ""
 		}
-		err := w.service.db.Model(&task).Updates(updates).Error
+		// Submission may enter after the read above. Never overwrite that new
+		// state (or a newly returned identity) with a false local cancellation.
+		changed := w.service.db.Model(&task).Where("provider_task_id = ? AND phase = ?", "", task.Phase).Updates(updates)
+		err := changed.Error
+		if err == nil && changed.RowsAffected == 0 {
+			return pendingDownloadSubmissionControl()
+		}
 		if err == nil {
 			serverlog.OperationDownloadTask.Event(w.service.log.Info()).Str("task_id", task.ID).Str("action", action).Msg(serverlog.OperationDownloadTask.Message("控制操作已完成"))
 		}
@@ -2678,7 +3261,14 @@ func (w *DownloadWorker) load(ctx context.Context, job ClaimedJob) (models.Downl
 	if err := json.Unmarshal([]byte(plaintext), &source); err != nil {
 		return task, record, nil, downloadpkg.Source{}, "", err
 	}
-	return task, record, client, downloadpkg.Source{Kind: source.Kind, URL: source.URL, Torrent: source.Torrent, Filename: source.Filename, ProviderItemID: source.ProviderItemID, ShareSelection: source.ShareSelection}, savePath, nil
+	if err := validateStoredContentSelection(source); err != nil {
+		return task, record, nil, downloadpkg.Source{}, "", err
+	}
+	executable := offlineSource(source, task)
+	if err := downloadpkg.BindOfflineRequired(client, executable.OfflineRequired); err != nil {
+		return task, record, nil, executable, savePath, err
+	}
+	return task, record, client, executable, savePath, nil
 }
 
 func (w *DownloadWorker) taskDownloaderClient(ctx context.Context, task *models.DownloadTask) (models.Downloader, downloadpkg.Client, string, error) {
@@ -2691,6 +3281,9 @@ func (w *DownloadWorker) taskDownloaderClient(ctx context.Context, task *models.
 	}
 	if !record.Enabled {
 		return record, nil, "", appError(CodeDownloaderUnavailable, "下载器已停用", nil)
+	}
+	if err := w.service.prepareBTSelectionWorkspace(ctx, *task, record); err != nil {
+		return record, nil, "", err
 	}
 	savePath, err := w.service.settings.ResolveSnapshot(ctx, record.Type, task.StagingAbsolutePath, task.StagingStorageID, task.StagingRelativePath)
 	if err != nil {
@@ -2736,10 +3329,15 @@ func (w *DownloadWorker) persistSubmittedTask(task *models.DownloadTask, phase, 
 		}
 		return active, err
 	}
-	result := w.service.db.Model(&models.DownloadTask{}).
-		Where("id = ? AND phase = ?", task.ID, models.DownloadTaskStatusCancelled).
-		Updates(map[string]any{"provider_task_id": task.ProviderTaskID, "provider_status": providerStatus, "updated_at": now})
-	return false, result.Error
+	return false, w.service.db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&models.DownloadTask{}).
+			Where("id = ? AND job_id = ? AND phase = ? AND (provider_task_id = '' OR provider_task_id = ?)", task.ID, task.JobID, models.DownloadTaskStatusCancelled, task.ProviderTaskID).
+			Updates(map[string]any{"provider_task_id": task.ProviderTaskID, "provider_status": providerStatus, "updated_at": now})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		return restoreDownloadCapacityTx(tx, *task, now)
+	})
 }
 
 func (w *DownloadWorker) cancelLateSubmittedProvider(ctx context.Context, task *models.DownloadTask, client downloadpkg.Client) error {
@@ -2748,14 +3346,14 @@ func (w *DownloadWorker) cancelLateSubmittedProvider(ctx context.Context, task *
 	err := client.Cancel(cleanupCtx, task.ProviderTaskID, false)
 	if err == nil || providerTaskMissing(err) {
 		serverlog.OperationDownloadTask.Event(w.service.log.Info()).Str("task_id", task.ID).Msg(serverlog.OperationDownloadTask.Message("已移除取消竞态中迟到的下载器任务并保留文件"))
-		return nil
+		return w.service.settlePendingDownloadControl(*task)
 	}
 	now := time.Now().UTC()
 	persistErr := w.service.db.Model(&models.DownloadTask{}).
 		Where("id = ? AND phase = ?", task.ID, models.DownloadTaskStatusCancelled).
 		Updates(map[string]any{
-			"last_error_code":    "downloader_control_failed",
-			"last_error_message": "下载器任务取消失败，请重试删除该下载记录",
+			"last_error_code":    downloadCancellationPending,
+			"last_error_message": downloadCancellationMessage,
 			"updated_at":         now,
 		}).Error
 	serverlog.OperationDownloadTask.Event(w.service.log.Warn()).Str("task_id", task.ID).Str("error_code", "downloader_control_failed").Msg(serverlog.OperationDownloadTask.Message("取消竞态中的下载器任务移除失败"))
@@ -2868,29 +3466,139 @@ func recoverableDownloadTelemetryError(code string) bool {
 }
 
 func (w *DownloadWorker) failure(task models.DownloadTask, err error) WorkerResult {
+	if errors.Is(err, errDownloadIdentityChanged) {
+		// A newer correction or cancellation owns the task now. Do not decorate
+		// that revision with this retired worker's failure.
+		return WorkerResult{}
+	}
 	code, retryable := downloadpkg.ErrorInfo(err)
 	var applicationError *AppError
 	if errors.As(err, &applicationError) {
 		code, retryable = ErrorCode(err), false
 	}
+	if code == "node_execution_control_upgrade_required" || code == "offline_clock_unknown" {
+		next := w.service.queue.clock.Now().Add(time.Minute)
+		return WorkerResult{RetryAt: &next, ErrorCode: code, ErrorMessage: ErrorMessage(err)}
+	}
 	if retryable {
 		return w.failureRetryable(task, err)
 	}
-	message := downloadFailureMessage(code, false)
-	_ = w.markFailure(task, code, message, true)
+	message := downloadFailureDescription(err, code, false)
+	var identityFailure *downloadIdentityFailure
+	if errors.As(err, &identityFailure) || (applicationError != nil && code == CodeTransferMediaUnrecognized) {
+		message = ErrorMessage(err)
+	}
+	if errors.Is(err, errDownloadIdentityInvalid) {
+		active, persistErr := w.markDownloadIdentityFailure(task, code, message)
+		if persistErr != nil {
+			return WorkerResult{ErrorCode: "download_state_persist_failed", ErrorMessage: "下载完成后的识别结果保存失败，请重试"}
+		}
+		if !active {
+			return WorkerResult{}
+		}
+	} else {
+		_ = w.markFailure(task, code, message, true)
+	}
 	operation := downloadOperation(task.ProviderType, task.SourceOrigin)
-	operation.Event(w.service.log.Error()).Str("task_id", task.ID).Str("error_code", code).Msg(operation.Message("执行失败"))
+	event := operation.Event(w.service.log.Error()).Str("task_id", task.ID).Str("error_code", code)
+	if identityFailure != nil {
+		event.Str("identity_stage", identityFailure.Stage).Str("identity_reason", identityFailure.Reason)
+	}
+	event = downloadFailureDiagnosticEvent(event, err)
+	event.Msg(operation.Message("执行失败"))
 	return WorkerResult{ErrorCode: code, ErrorMessage: message}
 }
 
 func (w *DownloadWorker) failureRetryable(task models.DownloadTask, err error) WorkerResult {
 	code, _ := downloadpkg.ErrorInfo(err)
-	message := downloadFailureMessage(code, true)
+	message := downloadFailureDescription(err, code, true)
 	_ = w.markFailure(task, code, message, false)
 	next := time.Now().UTC().Add(10 * time.Second)
+	if unconfirmedDownloadCode(code) {
+		next = time.Now().UTC().Add(time.Minute)
+	}
+	if task.OfflineReadyAt == nil && task.OfflineDeadlineAt != nil && task.OfflineDeadlineAt.Before(next) {
+		next = *task.OfflineDeadlineAt
+	}
 	operation := downloadOperation(task.ProviderType, task.SourceOrigin)
-	operation.Event(w.service.log.Warn()).Str("task_id", task.ID).Str("error_code", code).Time("retry_at", next).Msg(operation.Message("暂时失败，已安排自动重试"))
+	event := operation.Event(w.service.log.Warn()).Str("task_id", task.ID).Str("error_code", code).Time("retry_at", next)
+	downloadFailureDiagnosticEvent(event, err).Msg(operation.Message("暂时失败，已安排自动重试"))
 	return WorkerResult{RetryAt: &next, ErrorCode: code, ErrorMessage: message}
+}
+
+func downloadFailureDiagnosticEvent(event *zerolog.Event, err error) *zerolog.Event {
+	if diagnostic, ok := downloadpkg.FailureDiagnosticFromError(err); ok {
+		event.Str("download_stage", diagnostic.Stage)
+		if diagnostic.Timeout {
+			event.Bool("request_timeout", true)
+		}
+		if diagnostic.Canceled {
+			event.Bool("request_canceled", true)
+		}
+		if diagnostic.ProviderCode != "" {
+			event.Str("provider_error_code", diagnostic.ProviderCode)
+		}
+		if diagnostic.ProviderOperation != "" {
+			event.Str("provider_operation", diagnostic.ProviderOperation)
+		}
+		if diagnostic.ProviderHTTPStatus != 0 {
+			event.Int("provider_http_status", diagnostic.ProviderHTTPStatus)
+		}
+		if diagnostic.ProviderErrno != 0 {
+			event.Int("provider_errno", diagnostic.ProviderErrno)
+		}
+		if diagnostic.ProviderResponseKind != "" {
+			event.Str("provider_response_kind", diagnostic.ProviderResponseKind)
+		}
+	}
+	return event
+}
+
+func downloadFailureDescription(err error, code string, retryable bool) string {
+	message := downloadFailureMessage(code, retryable)
+	diagnostic, ok := downloadpkg.FailureDiagnosticFromError(err)
+	if !ok {
+		return message
+	}
+	label := ""
+	switch diagnostic.Stage {
+	case downloadpkg.FailureTargetValidation:
+		label = "验证目标目录"
+	case downloadpkg.FailureTaskDirectory:
+		label = "准备任务目录"
+	case downloadpkg.FailureOfflineSubmission:
+		label = "提交或核对原离线任务"
+	case downloadpkg.FailureSelectionSubmission:
+		label = "提交或核对原精准选集任务"
+	case downloadpkg.FailurePreparation:
+		label = "准备下载"
+	case downloadpkg.FailureSeedUpload:
+		label = "上传种子文件"
+	case downloadpkg.FailureShareReceive:
+		label = "接收分享文件"
+	}
+	if diagnostic.Timeout {
+		message = "请求超时；" + message
+	} else if diagnostic.Canceled {
+		message = "请求已取消；" + message
+	}
+	if diagnostic.ProviderCode != "" {
+		message += "（提供方错误码：" + diagnostic.ProviderCode + "）"
+	}
+	if diagnostic.ProviderOperation != "" {
+		label := map[string]string{"submit": "提交响应", "reconcile": "原任务核对", "cancel": "取消响应", "share_receive": "转存响应"}[diagnostic.ProviderOperation]
+		message += "；" + label
+	}
+	if diagnostic.ProviderHTTPStatus != 0 {
+		message += fmt.Sprintf("，HTTP %d", diagnostic.ProviderHTTPStatus)
+	}
+	if diagnostic.ProviderErrno != 0 {
+		message += fmt.Sprintf("，提供方编号 %d", diagnostic.ProviderErrno)
+	}
+	if diagnostic.ProviderResponseKind != "" {
+		message += "，" + map[string]string{"http_error": "HTTP 返回失败", "provider_error": "提供方返回失败", "invalid_response": "响应格式无效", "read_error": "响应读取失败", "response_too_large": "响应超出限制"}[diagnostic.ProviderResponseKind]
+	}
+	return "下载在“" + label + "”阶段未完成：" + message
 }
 
 // transferEnqueueFailure keeps transfer-domain failures out of the downloader
@@ -2919,22 +3627,60 @@ func (w *DownloadWorker) transferEnqueueFailure(task models.DownloadTask, err er
 
 func downloadFailureMessage(code string, retryable bool) string {
 	switch code {
+	case nodeprotocol.ErrorPathMappingInvalid:
+		return "原下载文件尚未通过节点目录核对，请检查节点可读挂载与任务分类目录。修复后继续核对原文件并入库"
+	case nodeprotocol.ErrorCompletionUpgradeRequired:
+		return "原下载已完成，当前节点尚不支持本任务所需的分类目录文件导出。请升级该节点后继续核对并入库"
+	case nodeprotocol.ErrorExportPreparing:
+		return "原下载已完成，节点正在校验文件并准备导出，将继续核对原任务"
+
+	case "downloader_share_result_unknown":
+		return "云端转存结果尚未确认，正在核对原任务输出；不会重复提交转存"
+	case quark.CodePending:
+		return "夸克已接收操作，正在核对原任务输出；不会重复提交转存"
+	case "downloader_submit_unknown":
+		return "云端提交结果尚未确认，已保留原操作凭证；请核对原任务，不要重新转存"
+	case "downloader_selection_result_unknown":
+		return "精准选集提交结果尚未确认，已保留原操作凭证；仅核对原任务，不重复提交"
+	case "downloader_submission_unconfirmed":
+		return "下载器尚未确认原提交结果，保留原任务等待核对，不能据此重新提交"
+	case quark.CodeIdentity, quark.CodeProof:
+		return "夸克授权与受管目录无法对应，请在连接管理中重新验证共同目录"
+	case "quark_share_changed", "quark_share_selection_invalid":
+		return "夸克分享内容已变化，原选择无法安全转存，请重新预览"
+	case quark.CodeIncomplete, quark.CodeInvalid:
+		return "夸克返回的目录或文件信息不完整，已停止本次处理"
 	case "downloader_share_expired", "node_source_share_expired":
-		return "115 分享已失效或已被取消，请重新选择资源"
+		return "115 分享已过期、失效或被取消，请更换有效分享后重新入库"
 	case "downloader_share_password_invalid", "node_source_share_password_invalid":
 		return "115 分享提取码有误，请核对原帖后重新搜索"
 	case "downloader_auth_failed":
 		return "下载器认证已失效，请更新连接凭据后重试"
 	case "downloader_rate_limited":
-		return "下载器请求受到限速，任务将延后重试"
+		if retryable {
+			return "下载器请求受到限速，任务将延后重试"
+		}
+		return "下载器请求受到限速，本次重试已结束"
+	case "downloader_preparation_failed":
+		if retryable {
+			return "下载准备失败，尚未提交离线下载；将有限次重试准备步骤"
+		}
+		return "下载准备失败，尚未提交离线下载；请检查错误后重试"
+	case "downloader_unavailable":
+		if retryable {
+			return "下载器暂时不可用，任务将按原状态自动重试"
+		}
+		return "下载器请求未取得可用结果，请检查连接和下载器状态"
 	case "downloader_source_invalid", "downloader_source_unsupported":
 		return "下载器拒绝了下载链接，请检查链接后重试"
+	case "downloader_selection_identity_required":
+		return "此来源尚未确认资源身份，下载器暂不能安全接收；请先由软件解析文件内容，再重新提交"
 	case "downloader_storage_unavailable":
 		return "下载目标目录不存在或已移动，请重新选择目录"
 	case "downloader_quota_exhausted":
 		return "115 离线下载配额已耗尽，请检查账号权益后重试"
 	case "downloader_task_exists":
-		return "115 已存在相同离线任务，但未能安全接管；请在 115 删除旧任务记录后重试"
+		return "115 已存在相同资源的任务，无法安全接管；请先检查原任务的归属和状态"
 	case "downloader_response_invalid":
 		return "下载器返回了无法识别的响应，请重新测试连接"
 	case "downloader_category_update_unsupported":
@@ -2956,6 +3702,16 @@ func downloadFailureMessage(code string, retryable bool) string {
 		return "下载已完成，但保存的文件清单无效，未执行入库"
 	case "download_completion_manifest_unavailable":
 		return "下载已完成，但暂时无法取得文件清单"
+	case tmdb.ErrorNetworkUnavailable:
+		return "下载已完成，但 TMDB 网络暂时不可用，媒体身份复核未完成；请稍后重试原任务，原文件已保留"
+	case CodeTMDBUnavailable:
+		return "下载已完成，但媒体元数据暂不可用，身份复核未完成；请检查元数据设置与原文件清单后重试，原文件已保留"
+	case tmdb.ErrorNoMatch:
+		return "下载已完成，但 TMDB 没有找到可确认的媒体身份，未自动入库；请核对识别条件，原文件和任务已保留"
+	case tmdb.ErrorAuthFailed, mediaRecognitionCredentialMissing, CodeTMDBTokenInvalid:
+		return "下载已完成，但 TMDB 凭据不可用，媒体身份复核未完成；请检查元数据设置，原文件已保留"
+	case mediaRecognitionLowConfidence:
+		return "下载已完成，但媒体身份匹配置信度不足，未自动入库；请核对识别条件，原文件已保留"
 	}
 	if retryable {
 		return "下载器暂时不可用，任务将自动重试"
@@ -2964,6 +3720,9 @@ func downloadFailureMessage(code string, retryable bool) string {
 }
 
 func downloadOperation(providerType, sourceOrigin string) serverlog.Operation {
+	if providerType == models.DownloaderTypeQuarkShare {
+		return serverlog.OperationQuarkShareIngest
+	}
 	if sourceOrigin == models.DownloadSourceOriginShare || sourceOrigin == models.DownloadSourceOriginProviderIngest {
 		return serverlog.OperationPan115ShareIngest
 	}
@@ -2971,6 +3730,55 @@ func downloadOperation(providerType, sourceOrigin string) serverlog.Operation {
 		return serverlog.OperationPan115OfflineDownload
 	}
 	return serverlog.OperationDownloadTask
+}
+
+// Queue owns retry exhaustion, so its terminal decision must finalize the
+// domain projection in the same transaction rather than leave it submitting.
+func finalizeFailedDownloadTx(tx *gorm.DB, job models.Job, code, message string, now time.Time) error {
+	if job.JobType != "download" {
+		return nil
+	}
+	var task models.DownloadTask
+	if err := tx.First(&task, "job_id = ?", job.ID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if task.Phase == models.DownloadTaskStatusCancelled || task.Phase == models.DownloadTaskStatusCompleted {
+		return nil
+	}
+	if err := tx.Model(&task).Updates(map[string]any{
+		"phase": models.DownloadTaskStatusFailed, "last_error_code": code,
+		"last_error_message": message, "finished_at": now, "updated_at": now,
+	}).Error; err != nil {
+		return err
+	}
+	// A definite rejection of a local share receive is not a live native
+	// download. Finish its slot in the same transaction as the failed Job;
+	// established provider/output/native evidence keeps its original owner.
+	preparationEnded := code == "downloader_preparation_failed" ||
+		code == "downloader_share_expired" && task.ProviderType == models.DownloaderTypePan115Offline &&
+			task.SourceOrigin == models.DownloadSourceOriginShare && task.OfflineKind == "" &&
+			normalizeExecutionLocation(task.ExecutionLocation) == models.NodeLocationServer
+	if preparationEnded && downloadPreparationCandidate(task) {
+		if err := releaseDownloadCapacityTx(tx, task, now); err != nil {
+			return err
+		}
+		return syncFailedFollowClaims(tx, task.ID, now)
+	}
+	return nil
+}
+
+func terminalDownloadFailureMessage(code, message string) string {
+	// Reconstruct finite public wording from the error contract. Detailed
+	// provider stage/HTTP/errno evidence remains in the execution log.
+	switch code {
+	case "downloader_unavailable", "downloader_rate_limited", "downloader_preparation_failed", "downloader_category_update_failed":
+		return downloadFailureMessage(code, false)
+	default:
+		return message
+	}
 }
 
 func (w *DownloadWorker) markFailure(task models.DownloadTask, code, message string, finished bool) error {
@@ -2988,7 +3796,13 @@ func (w *DownloadWorker) markFailure(task models.DownloadTask, code, message str
 			return nil
 		}
 		if finished {
-			return syncFailedFollowClaims(tx, task.ID, now)
+			var current models.DownloadTask
+			if err := tx.First(&current, "id = ?", task.ID).Error; err != nil {
+				return err
+			}
+			if !downloadCompletionPending(current) {
+				return syncFailedFollowClaims(tx, task.ID, now)
+			}
 		}
 		return nil
 	})

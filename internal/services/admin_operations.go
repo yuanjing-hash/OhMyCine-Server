@@ -110,7 +110,7 @@ func (s *AdminService) DashboardOperations(ctx context.Context, actor Actor) map
 				Status string
 				Count  int64
 			}
-			if err := query.Select("status,COUNT(*) AS count").Group("status").Scan(&groups).Error; err != nil {
+			if err := query.Where("status IN ?", activeJobStatuses()).Select("status,COUNT(*) AS count").Group("status").Scan(&groups).Error; err != nil {
 				return nil, err
 			}
 			facts := make([]DashboardFact, 0, len(groups))
@@ -138,7 +138,7 @@ func (s *AdminService) DashboardOperations(ctx context.Context, actor Actor) map
 	}
 	if actor.Can(authz.PermissionDownloadsReadAll) || actor.Can(authz.PermissionDownloadsReadOwn) {
 		put("download-summary", func() ([]DashboardFact, error) {
-			query := db.Model(&models.DownloadTask{}).Joins("JOIN jobs j ON j.id = download_tasks.job_id")
+			query := db.Model(&models.DownloadTask{}).Joins("JOIN jobs j ON j.id = download_tasks.job_id").Where("download_tasks.history_cleared_at IS NULL AND j.history_cleared_at IS NULL")
 			if !actor.Can(authz.PermissionDownloadsReadAll) {
 				query = query.Where("download_tasks.owner_id = ?", actor.User.ID)
 			}

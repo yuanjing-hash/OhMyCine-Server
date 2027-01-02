@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	serverlog "github.com/yuanjing-hash/OhMyCine-Server/internal/logging"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/medialibrary"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
@@ -542,6 +543,79 @@ func TestLocalWatcherDeliversPathAndRetriesFailure(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || calls != 2 {
 		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func TestLocalWatcherRecoversDetachedChangesAndOverflow(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "Missed.S01E01.mkv"), []byte("episode"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	library := models.MediaLibrary{BaselineGeneration: 1, IncrementalMinutes: 1, Recursive: true}
+	storage := models.Storage{RootPath: root}
+	backend := localMediaLibraryBackend{}
+	opened, err := backend.OpenListener(context.Background(), library, storage, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := opened.(*localMediaLibraryListener)
+	defer func() { _ = listener.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	calls := 0
+	err = listener.Run(ctx, func(reconcileCtx context.Context, kind string) error {
+		calls++
+		if _, scoped := providerChangeScopeFromContext(reconcileCtx); scoped || kind != "full" {
+			t.Fatalf("recovery scope=%v kind=%s", scoped, kind)
+		}
+		if calls == 2 {
+			return errMediaLibraryEventReconcileDeferred
+		}
+		result, scanErr := backend.Scan(reconcileCtx, MediaLibraryScanRequest{
+			Library: library, Storage: storage, VideoExtensions: []string{".mkv"},
+		})
+		if scanErr != nil || len(result.Files) != 1 || result.Files[0].RelativePath != "/Missed.S01E01.mkv" {
+			t.Fatalf("recovery files=%+v err=%v", result.Files, scanErr)
+		}
+		if calls == 1 {
+			go func() {
+				for range 2 {
+					select {
+					case listener.watcher.Errors <- fsnotify.ErrEventOverflow:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		} else {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || calls != 3 {
+		t.Fatalf("recovery calls=%d err=%v", calls, err)
+	}
+}
+
+func TestLocalWatcherStopsWhenChannelsClose(t *testing.T) {
+	for _, closeEvents := range []bool{true, false} {
+		events := make(chan fsnotify.Event)
+		failures := make(chan error)
+		if closeEvents {
+			close(events)
+		} else {
+			close(failures)
+		}
+		listener := localMediaLibraryListener{watcher: &fsnotify.Watcher{Events: events, Errors: failures}, incremental: time.Hour}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := listener.Run(ctx, func(context.Context, string) error {
+			t.Fatal("closed channel triggered a scan")
+			return nil
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("closed events=%v err=%v", closeEvents, err)
+		}
 	}
 }
 

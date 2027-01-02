@@ -32,11 +32,11 @@ OhMyCine Server 是一个**以媒体流水线为核心**的自托管后端，负
 
 多站搜索现在由 Server 生命周期级共享协调器执行受控并行，而不是逐站串行或为每次请求无限创建 goroutine。普通标题与 TMDB 多语言搜索共用每站独立超时、全局并发上限、站点限速、取消和稳定排序；SSE 按 `media/progress/site/done/error` 渐进输出完整计数快照和单站结果，单站失败不影响其它站点，JSON 降级接口复用同一最终投影。以 `owner + media_type + tmdb_id` 为身份的 Acquisition 聚合持久记录订阅、下载、整理、入库和失败阶段，并由 Download/Transfer/Follow 状态幂等推进；Player 与 Server Web 读取同一安全投影，冻结下载器、目标库和分类选项，重试不会采用新的默认值。
 
-可配置周期工作已收敛为统一五段 Cron 调度器：定义保存 IANA 时区、misfire、重叠、重试和最大运行时间，执行只向持久任务队列投递现有领域 Job。自动追更、媒体库增量复核、CookieCloud、115 回收站、目录诊断/可选修复和 STRM 增量一致性检查使用统一定义；生活事件、文件/provider 监听补偿、下载器轮询、队列/上传心跳仍是常驻运行循环。媒体库只在首次启用或来源替换后自动执行一次完整基线；日常和周期任务使用增量入口，只有管理员明确点击“完整核对”才读取整棵目录树，而且产物阶段仍只执行实际差异。系统迁移定义使用唯一非空 `managed_key`，启动只补缺失定义，不收编同目标手工计划，也不覆盖用户在计划任务页修改的 Cron；仅显式修改对应业务周期或启用状态时同步该 managed 定义。
+可配置周期工作已收敛为统一五段 Cron 调度器：定义保存 IANA 时区、misfire、重叠、重试和最大运行时间，执行只向持久任务队列投递现有领域 Job。自动追更、媒体库增量复核、CookieCloud、115 回收站、目录诊断/可选修复和 STRM 增量一致性检查使用统一定义；生活事件、文件/provider 监听补偿、下载器轮询、队列/上传心跳仍是常驻运行循环。媒体库在首次启用或来源替换后执行完整基线；本地首次初始化先挂接 watcher 再扫描，之后按积压事件处理变化。已有本地库重挂监听或收到 watcher 错误/溢出时，通过现有全量入口补齐漏掉的源文件；普通事件和增量周期仍按已知路径处理，云端规则保持原状。源目录补扫的产物阶段仍只执行实际差异，显式完整产物核对继续由管理员触发。系统迁移定义使用唯一非空 `managed_key`，启动只补缺失定义，不收编同目标手工计划，也不覆盖用户在计划任务页修改的 Cron；仅显式修改对应业务周期或启用状态时同步该 managed 定义。
 
 自动分类入库采用 MoviePilot 的“媒体类型目录 → 类型内分类目录”层级原则，但保持 OhMyCine 自己的 Profile、任务快照和执行器实现：所有新任务先固定进入 `电影` 或 `电视剧`，再进入对应 Profile 分类、作品和季目录。本地、115 同源、跨数据源、插件下载与自动追更共享同一规范化模板；升级不会改写已排队任务的冻结模板或自动搬动已有文件。
 
-电视剧详情现已提供 MoviePilot 风格的多季订阅入口，并在创建前展示站点顺序、下载器、目标媒体库、检查周期、分辨率/编码/来源/发布组、包含与排除词、做种/年龄/大小、单次资源上限和下载优先级。保存后形成版本化、无凭据的执行快照；以后修改全局配置不会漂移旧订阅，编辑通过 revision CAS 生成下一版。到期订阅只创建持久 `follow-search` Job，Worker 重新验证 owner 权限和配置，复用 `MediaCoverageService`、多语言身份搜索、SiteService opaque result claim 与 DownloadService；它不持久化真实 torrent/magnet URL，也不直接调用下载器或移动文件。明确缺集先建立逐集 claim，再由稳定排序与集合覆盖选择单集、多集或整季资源；下载仍沿用 Download → Transfer → Import → STRM/refresh/notify 流水线。`active|paused|completed|blocked` 状态、运行记录和安全错误可在订阅管理页查看，`completed` 仍会按周期低成本复核，发现新已播缺集后重新进入追更。
+电视剧详情现已提供 MoviePilot 风格的多季订阅入口，并在创建前展示站点顺序、下载器、目标媒体库、检查周期、分辨率/编码/来源/发布组、包含与排除词、做种/年龄/大小、单次资源上限和下载优先级。保存后形成版本化、无凭据的执行快照；以后修改全局配置不会漂移旧订阅，编辑通过 revision CAS 生成下一版。到期订阅只创建持久 `follow-search` Job，Worker 重新验证 owner 权限和配置，复用 `MediaCoverageService`、多语言身份搜索、SiteService opaque result claim 与 DownloadService；它不持久化真实 torrent/magnet URL，也不直接调用下载器或移动文件。明确缺集先建立逐集 claim，再由稳定排序与集合覆盖选择单集、多集或整季资源；下载仍沿用 Download → Transfer → Import → STRM/refresh/notify 流水线。`active|paused|completed|blocked` 状态、运行记录和安全错误可在订阅管理页查看，`completed` 只表示所选季已有可信完结依据且实际文件完整入库，终止自动搜索并保留历史；连载剧仅补齐当前已播集时保持 `active`，继续定期检查。旧 `completed` 且仍带下一次检查时间的记录按当前补齐兼容处理，使用本地目录事实和常规执行逐步核对。
 
 下载预分类完成后 Server 不只设置 qBittorrent Category，还必须显式调用 `setLocation(暂存目录/分类)` 后才恢复下载；因为用户关闭 Automatic Torrent Management 时，单独修改 Category 不会改变保存位置。入库源解析仅对旧任务兼容查找暂存根目录，新任务的正常路线始终是分类目录。`copy|symlink` 入库后进入独立做种管理，按任务快照的时长/分享率条件采样；`copy` 达标后删任务与暂存源数据，`symlink` 只删任务并永久保留链接源，`move` 入库后以 `deleteData=false` 清理 qBittorrent 任务。自动清理默认关闭。
 
@@ -54,7 +54,7 @@ Server 已完成管理基础与 Web UI v0.2 壳层：Go/Gin + SQLite/GORM、显�
 
 目录结构诊断同样从 catalog 发布事务中解耦：媒体库首次建立或 Storage/相对根/provider 根身份真正变化时生成新的来源版本，完整目录发布与后台识别收敛后只自动诊断一次；普通全量/增量扫描、服务重启、页面读取和人工识别不会对已完成来源版本重复触发，管理员仍可随时手动重新诊断。后台分批读取当前 generation，并用固定 128 个本地 worker 计算视频与伴随文件目标。缺少季集等信息项不进入默认处理列表，非法路径、模板不可用、重复视频目标和伴随文件冲突按完整问题与冲突成员正常化入库并由 Server 分页。确定性的目录/文件名不一致项（包括视频与 JPG、字幕等伴随文件）在全局或按类型预览时由 Server 跨页自动纳入，不需要逐项建立人工选择；冲突、识别失败、模板及非法路径仍等待明确决定。管理端显示排队、处理中、检查进度、分类计数和 scan-run 关联；诊断始终只读，只有终态问题结果才能生成冻结预览，并在用户再次确认后进入独立修复 Job。数据库、队列或代际基础设施故障才显示“目录结构诊断系统失败”，且不改变已发布 catalog 的成功状态。
 
-扫描日志复用统一 runtime log center，并用 `library_id + scan_run_id + generation + scan_kind` 串联枚举、128-worker 处理、staging、发布、识别和产物调度。info 级记录节流后的分页/批次进度、耗时、有效并发、结果和最多 20 个变更样本，debug 级才记录逐媒体安全动作；媒体名清除控制字符并拒绝 URL/绝对路径。Provider ID、物理/相对路径、Cookie、请求 URL、响应体、原始错误、SQL、checkpoint 与 source fingerprint 均不得进入控制台、JSONL、API 或 WebUI。
+扫描日志复用统一 runtime log center，并用 `library_id + scan_run_id + generation + scan_kind` 串联枚举、128-worker 处理、staging、发布、识别和产物调度。info 级记录节流后的分页/批次进度、耗时、有效并发、结果和最多 20 个变更样本，debug 级才记录逐媒体安全动作；媒体名清除控制字符并拒绝 URL/绝对路径。Provider ID、私有物理根、未经受控根验证的 provider 路径、Cookie、请求 URL、响应体、原始错误、SQL、checkpoint 与 source fingerprint 均不得进入控制台、JSONL、API 或 WebUI。业务执行记录仅允许“配置显示名＋已经验证的受控相对位置”，不放宽其它日志字段的脱敏规则。
 
 Server 管理端现将媒体库配置和内容浏览分开：原 `/system/media-libraries` 仅改名为“媒体库管理”，发现分组新增“媒体库”海报墙。单库继续使用现有 catalog；“全部库”在后端完成稳定身份去重和正确分页，只以媒体类型 + TMDB ID 合并可信匹配，未匹配作品保持库隔离。作品详情展示扫描事实中的真实文件与季集覆盖，并通过 opaque work token 组合现有 TMDB 候选、人工覆盖、清除覆盖和重新刮削；普通重新刮削不移动源文件。源文件删除使用独立 `media_libraries.media_delete` 权限和 preview/confirm：只作用于一个明确媒体库的当前作品，本地逐文件复核 canonical root/Reparse Point，115 逐项复核 Storage/库根 ancestry 与稳定身份后送入回收站；完成项持久 checkpoint，catalog 收敛后再调度产物、STRM 和媒体服务器刷新。
 
@@ -94,7 +94,11 @@ v25 新增媒体库识别单元和安全缓存持久化，Entry 关联识别投�
 
 Server 运行日志已经形成独立基础设施：zerolog 事件在统一脱敏后同时写入 stdout 与本地 JSONL，默认按 20 MiB 切割、gzip 压缩，并以 10 个分片、30 天和 500 MiB 三项上限清理最旧历史。管理端顶栏日志中心通过 `logs.read` 查询并组合筛选模块、组件、插件和业务关联 ID；导出和策略修改分别由 `logs.export`、`logs.configure` 控制。运行日志与 SQLite 审计日志分域、分权、分开保留，日志文件故障时 Server 降级为 stdout 而不退出。
 
-下载器纵向切片现已接入真实持久队列：管理员可创建、编辑、测试和删除 qBittorrent 连接；qBittorrent 下载目录不再属于某个下载器或 Storage，而是在 `/system/settings` 通过全局 Server 目录选择器配置一份统一绝对暂存目录，支持 Server 可见 Windows 盘符/UNC 与 Linux 挂载点。115 原生离线下载器则受 provider 约束：复用一个 115 数据源的加密 Cookie，并通过 Storage-scoped 目录令牌选择该数据源根内任意子目录；数据库私有保存稳定 provider directory ID，管理 API 只显示数据源名和 Storage-relative 路径。115 离线任务以生活事件广播作为低延迟完成检查信号，事件到达后立即重新读取任务状态和输出清单；20 秒低频查询继续作为漏事件补偿，等待期间只刷新本地 Job lease，不把生活事件直接当作完成事实。管理端通过顶部页签切换进行中、历史记录、新建下载、做种管理和下载器管理，不再把所有区域纵向平铺；`GET /api/v1/downloads?scope=active|history|all` 按 download→transfer→seeding 完整流水线判定范围，失败或未收口的后续仍留在进行中。取消会先调用 provider `Cancel(taskID, false)` 删除下载器任务并保留文件，成功或 task-not-found 后才停止 OhMyCine 后续流水线、释放 Follow claim 并保留 cancelled 历史；provider 失败时不伪取消。failed/cancelled/completed 终态删除默认同样以 `delete_data=false` 删除 provider 任务、保留文件，再清理本地记录；只有用户显式勾选完全删除才传 `true` 删除源/临时文件。Submit 与取消竞态时，迟到 provider ID 会先持久化再立即用 `false` 清理，失败留下可诊断重试事实。保存和执行均重新校验路径、symlink 与 Reparse Point，下载任务入队时快照绝对路径、媒体分类 Profile revision、来源/目标数据源身份和 route version；旧 Storage-relative/无 route 快照任务只走旧兼容执行器，不会被升级后静默重路由。下载完成会同时持久化 provider 完整清单与安全入库清单，只有识别、转移和目标对账全部成功后才精确清理二者差集；任何 partial、非子集、路径/文件变化都会保留数据。qBittorrent `copy|symlink` 将该清理延后到做种收口，115 只按已验证稳定 item ID 送回收站，不递归猜测目录内容。TMDB 凭据按“用户 AES-GCM 自定义凭据 → 部署凭据 → 正式构建内置应用凭据”解析，并显式区分 v4 Read Access Token/Bearer 与 v3 API Key/`api_key` query；管理 API 只显示来源和类型，清除自定义凭据自动回到下一级。v11 前的 Token 密文不重写并继续按 Read Access Token 使用。默认 API 优先短域名且只在网络错误时回退旧域名，401/403 或其它 HTTP 响应不回退；自定义 API 与图片 HTTPS 前缀分别通过固定真实请求测试成功后才独立保存。裸磁力先获取 metadata、暂停并复用 `ParseFilename + TMDB + classification.Classify` 做轻量刮削，再把结果安全映射为暂存根内的 qBittorrent category 后恢复下载；缺少凭据、认证/网络失败、无结果或低置信时自动归入 `未识别`，不阻塞后续任务，完成后再次复核。qBittorrent 新旧 API 与 OMC tag 幂等接管和 115 原生离线下载均已覆盖。最终媒体库不再由下载器介质硬限制：local→local 与同一 115 Connection→同一 115 Connection 保留原生整理；local→115、115→local 和不同 115 Connection 之间使用统一受管暂存、空间预检、完整 SHA1 校验、上传/放置和目标对账，上传成功不会提前删除仍在做种的 qBittorrent 源。Transmission、OpenList/Alist 与 CloudDrive2 的具体写入 adapter 仍由后续切片实现。
+业务执行日志复用这一个 JSONL 存储，统一记录中文对象、动作、原因和实际结果，用 `job_id`、`follow_run_id`、`attempt_number` 区分任务及执行轮次；`task_id` 继续表示业务任务。任务详情默认展示执行摘要与按发生顺序排列的过程，订阅运行记录提供“查看本轮过程”，原队列状态和执行尝试作为辅助信息保留。新增 `GET /api/v1/jobs/:id/execution-logs` 与 `GET /api/v1/follows/:id/runs/:run_id/execution-logs`：普通用户只看自己当前有权查看的执行，不需要全局 `logs.read`，每条返回前重新校验当前库、站点和下载器权限；资源权限撤销后不通过旧句子、样例或链接泄漏信息。
+
+追更的查询名称数、累计返回条目、筛选后候选、已接受提交、新建和复用任务各自保持真实单位。下载器受理不表示下载完成，移动确认不表示改名成功，媒体服务器受理刷新也不表示索引完成。日志为被动观测，不增加网盘请求、扫描或文件操作，不改变选路、幂等和重试策略。过程查询使用固定快照与有界分页；缺失、部分或降级历史明确说明，不能用日志缺失推断业务没有执行，也不回填旧版本事实。全局日志查询、筛选项和导出同样与当前库／站点／下载器范围取交集，不额外要求任务或 Follow 读权限；有资源限制时，无法证明关联的保护域旧记录整行隐藏并标记部分返回。已知不完整的 gzip 导出通过 `X-Log-Partial` 告知页面，原导出格式保持不变。
+
+下载器纵向切片现已接入真实持久队列：管理员可创建、编辑、测试和删除 qBittorrent 连接；qBittorrent 下载目录不再属于某个下载器或 Storage，而是在 `/system/settings` 通过全局 Server 目录选择器配置一份统一绝对暂存目录，支持 Server 可见 Windows 盘符/UNC 与 Linux 挂载点。115 原生离线下载器则受 provider 约束：复用一个 115 数据源的加密 Cookie，并通过 Storage-scoped 目录令牌选择该数据源根内任意子目录；数据库私有保存稳定 provider directory ID，管理 API 只显示数据源名和 Storage-relative 路径。115 离线任务以生活事件广播作为低延迟完成检查信号，事件到达后立即重新读取任务状态和输出清单；20 秒低频查询继续作为漏事件补偿，等待期间只刷新本地 Job lease，不把生活事件直接当作完成事实。管理端通过顶部页签切换进行中、历史记录、新建下载、做种管理和下载器管理，不再把所有区域纵向平铺；`GET /api/v1/downloads?scope=active|history|all` 按 download→transfer→seeding 完整流水线判定范围，失败或未收口的后续仍留在进行中。取消会先调用 provider `Cancel(taskID, false)` 删除下载器任务并保留文件，成功或 task-not-found 后才停止 OhMyCine 后续流水线、释放 Follow claim 并保留 cancelled 历史；provider 失败时不伪取消。failed/cancelled/completed 终态默认移除记录并保留源文件；已知 provider 任务仍执行非破坏性清理，暂时不可访问时保留私有控制继续收尾，不阻止本地记录移除。只有用户显式勾选清理源/临时文件才传 `delete_data=true`，文件清理受理与实际删除完成分别表达。尚未原生提交的准备失败使用有限重试，取消后结束准备占用并释放下载名额；目录或种子准备回执不能代表一个已运行的离线下载。Submit 与取消竞态时，迟到 provider ID 会先持久化再立即用 `false` 清理，失败留下可诊断重试事实。保存和执行均重新校验路径、symlink 与 Reparse Point，下载任务入队时快照绝对路径、媒体分类 Profile revision、来源/目标数据源身份和 route version；旧 Storage-relative/无 route 快照任务只走旧兼容执行器，不会被升级后静默重路由。下载完成会同时持久化 provider 完整清单与安全入库清单，只有识别、转移和目标对账全部成功后才精确清理二者差集；任何 partial、非子集、路径/文件变化都会保留数据。qBittorrent `copy|symlink` 将该清理延后到做种收口，115 只按已验证稳定 item ID 送回收站，不递归猜测目录内容。TMDB 凭据按“用户 AES-GCM 自定义凭据 → 部署凭据 → 正式构建内置应用凭据”解析，并显式区分 v4 Read Access Token/Bearer 与 v3 API Key/`api_key` query；管理 API 只显示来源和类型，清除自定义凭据自动回到下一级。v11 前的 Token 密文不重写并继续按 Read Access Token 使用。默认 API 优先短域名且只在网络错误时回退旧域名，401/403 或其它 HTTP 响应不回退；自定义 API 与图片 HTTPS 前缀分别通过固定真实请求测试成功后才独立保存。裸磁力先获取 metadata、暂停并复用 `ParseFilename + TMDB + classification.Classify` 做轻量刮削，再把结果安全映射为暂存根内的 qBittorrent category 后恢复下载；缺少凭据、认证/网络失败、无结果或低置信时自动归入 `未识别`，不阻塞后续任务，完成后再次复核。qBittorrent 新旧 API 与 OMC tag 幂等接管和 115 原生离线下载均已覆盖。最终媒体库不再由下载器介质硬限制：local→local 与同一 115 Connection→同一 115 Connection 保留原生整理；local→115、115→local 和不同 115 Connection 之间使用统一受管暂存、空间预检、完整 SHA1 校验、上传/放置和目标对账，上传成功不会提前删除仍在做种的 qBittorrent 源。Transmission、OpenList/Alist 与 CloudDrive2 的具体写入 adapter 仍由后续切片实现。
 
 115 转存不再配置独立侧栏、媒体库级绑定或“中转目录”。下载页选择 115 Downloader 后，在同一表单切换“离线下载 / 分享转存”，两者共用 Downloader 下载目录并分别使用 `omc-<task-id>` 子目录，由 Download Worker 独占。权威 `SiteType=pt` 的结果只能进入非网盘 BT Downloader，绝不转 magnet；`SiteType=bt` 的站点可直接提交受支持 URL/magnet，返回 `.torrent` 时经有界 bencode 解析并按原始 `info` 字节计算 BTIH 后转 magnet 交给 115，未知来源 fail closed。115 provider 状态按 `0 等待、1 运行、2 完成、-1 失败` 解释。
 
@@ -938,6 +942,10 @@ func (d *DiscoveryService) Download(ctx context.Context, userID int64, torrent *
 
 ### 10.4 追更 (Follow/Subscribe)
 
+追更按实际文件和作品目录核对同名版本。首季标注年份与首播年冲突，或者后续季早于首播年时，按文件重新识别，不直接套用订阅的 TMDB ID。后续季可以使用自己的播出年份。搜索词和结果排序保持原样。
+
+原下载完成后，如果用户取消了入库，且尚未写入媒体、发布入库结果或清理源文件，Server 在确认文件操作结束后释放相关集数。服务启动和追更对账也会处理升级前的旧记录。同一订阅的追更跳过已取消的原选择，继续查找其他资源。仅当用户明确选择重新入库时，才会重新占用该文件清单覆盖的集数。详见[入库恢复接口](../api/import-recovery.md)。
+
 ```text
 电视剧详情选择一个或多个季
   → 保存版本化 execution snapshot
@@ -954,7 +962,7 @@ func (d *DiscoveryService) Download(ctx context.Context, userID int64, torrent *
 
 `follow_subscriptions` 保存当前 revision、生命周期 revision 和无敏感值策略；`follow_runs` 在入队时复制完整快照，因此普通编辑不会改变已经开始的运行。暂停与恢复都会推进生命周期 revision，即使快速暂停后恢复，旧队列任务也不能复活；旧运行只有在配置与生命周期 revision 均匹配时才能回写订阅最终状态。`follow_subscription_seasons` 通过 `(owner_id, tmdb_id, season_number)` 唯一约束阻止同一用户重复订阅同一季；`follow_episode_claims` 将集号关联到 run、稳定资源指纹和下载任务，避免重启、重试或整季包产生重复提交。暂停或删除不会取消已经提交的下载，但 Worker 在每次外部调用和下载交接前都会重新检查订阅是否仍可执行，并在创建 DownloadTask 的同一写事务内执行最后状态校验，关闭检查与持久化之间的竞态窗口。
 
-过滤和选择顺序是确定性的：先证明作品与季集覆盖，再应用包含/排除、分辨率、编码、来源、发布组、大小、做种和资源年龄；随后优先覆盖更多仍缺集数，再按用户站点顺序、质量偏好、做种数、发布时间和稳定资源指纹裁决。`future` 与 `unknown` 永不下载；无合格候选为可重试 `no_match`，身份/覆盖率或配置不确定则进入 `blocked`。所有公开 API、Job payload、事件和运行摘要都不包含站点凭据、真实下载地址、绝对路径或上游响应体。
+过滤和选择顺序是确定性的：先证明作品与季集覆盖，再应用包含/排除、分辨率、编码、来源、发布组、大小、做种和资源年龄；随后优先覆盖更多仍缺集数，再按用户站点顺序、质量偏好、做种数、发布时间和稳定资源指纹裁决。`future` 与 `unknown` 永不下载，其他未知剧集不阻止独立确定的缺集。整包下载保留完整声明的集号边界，分享按实际目录选择精确缺集文件；不能把复合集号简化成首集。无合格候选为可重试 `no_match`；没有明确缺集但仍有覆盖不确定时，本轮保留 `follow_coverage_unknown`，订阅保持 `active` 并按计划复查，不宣称已补齐。身份、权限或配置失败仍按原规则阻止执行。所有公开 API、Job payload、事件和运行摘要都不包含站点凭据、真实下载地址、绝对路径或上游响应体。
 
 ## 11. 文件转移引擎 (Transfer Engine)
 
@@ -963,6 +971,10 @@ func (d *DiscoveryService) Download(ctx context.Context, userID int64, torrent *
 本地实现支持 `move`、`copy`、`symlink`；115 云端实现支持同一 Connection 内的 `move`、`copy`，两者都复用 `ask`、`overwrite`、`skip`、`rename` 冲突策略。`ask` 会产生 ActionRequest 并释放 worker slot；115 覆盖先把已验证位于目标媒体库根内的冲突项送入回收站，复制结果无法唯一确认时保留数据并失败。成功后递增媒体库 `dirty_generation`，交给并发监听/对账机制刷新索引。跨账号/跨网盘传输、STRM、媒体服务器通知和 hardlink 仍按后续切片接入。
 
 ### 11.1 转移引擎
+
+115 multipart 上传复用首次计算的摘要，每隔约五分钟在分片边界重新尝试秒传。未命中或本次检查暂时失败时继续原上传；确认秒传成功后终止原 multipart 会话，不再提交它的完成回调，并沿原目标文件查找流程收尾。此优化不修改离线下载的三十分钟截止策略。
+
+整理版本标签和搜索音频展示复用 DTS 档位识别，保留 DTS-HD MA/HRA，并支持 DTS:X、DTS-HD HR、DTS-ES、DTS 96-24 和 DTS Express；不为此增加 ffprobe 请求或改动作品搜索关键词。
 
 ```go
 // internal/services/transfer.go
@@ -1324,7 +1336,8 @@ POST   /api/v1/sites/{id}/test               # 测试站点连接
 GET    /api/v1/sites/{id}/categories         # 获取站点分类
 
 # ====== 下载器管理 ======
-GET    /api/v1/downloaders                   # 下载器列表（脱敏）
+GET    /api/v1/downloaders/options           # 当前用户可使用的启用下载器（安全选项）
+GET    /api/v1/downloaders                   # 下载器配置管理列表（downloaders.read）
 POST   /api/v1/downloaders                   # 添加下载器
 PATCH  /api/v1/downloaders/{id}             # 更新下载器/凭据
 DELETE /api/v1/downloaders/{id}             # 删除无活跃任务引用的配置
@@ -1386,6 +1399,9 @@ GET    /api/v1/media-libraries/{id}                    # 媒体库详情
 POST   /api/v1/media-libraries/{id}/scan               # 立即扫描
 GET    /api/v1/media-libraries/{id}/entries            # 文件事实分页
 GET    /api/v1/media-libraries/{id}/catalog            # 作品聚合分页
+POST   /api/v1/media-libraries/{id}/catalog/{work}/entries/{entry}/upgrade-preview
+GET    /api/v1/media-upgrades/{upgrade}                # 精确版本洗版状态
+POST   /api/v1/media-upgrades/{upgrade}/submit         # 新版就绪后回收指定旧版
 GET    /api/v1/media-libraries/{id}/runs               # 扫描记录
 GET    /api/v1/media-libraries/{id}/provider-events?page=1 # 暂停自动处理的通知，固定每页 50 条
 GET    /api/v1/media-libraries/{id}/recognitions       # 识别单元分页
@@ -1401,6 +1417,7 @@ DELETE /api/v1/files/{connection_id}/delete  # 删除文件
 
 # ====== 用户管理 ======
 GET    /api/v1/users                         # users.read
+PUT    /api/v1/users/order                   # users.read + users.update，按 ids 保存账户顺序，Owner 固定首位
 POST   /api/v1/users                         # users.create
 PATCH  /api/v1/users/{id}                    # users.update
 POST   /api/v1/users/{id}/disable            # users.disable
@@ -1419,6 +1436,8 @@ GET    /api/v1/permissions                   # roles.read
 GET    /api/v1/audit                         # audit.read
 
 # ====== 系统设置 ======
+GET    /api/v1/settings/follows              # settings.read；新订阅字幕默认值及revision
+PATCH  /api/v1/settings/follows              # settings.update；revision CAS，不改既有订阅
 GET    /api/v1/settings                      # 获取设置
 PUT    /api/v1/settings                      # 更新设置
 GET    /api/v1/settings/metadata             # 元数据设置（凭据来源与非敏感路由）
@@ -1444,6 +1463,12 @@ GET    /api/v1/sync/status                   # 同步状态
 # ====== WebSocket ======
 WS     /ws/events                            # 实时事件推送
 ```
+
+#### Player 同目录外挂字幕
+
+具备媒体库读取权限的 Player 可从 bootstrap 的 `player_sidecar_subtitles_v1` 能力判断支持情况。播放已选版本时单独调用 `GET /api/v1/player/media-entries/:id/subtitles`。响应采用标准信封，`data.version` 为 1，`data.subtitles` 为数组。每项包含 `id`（64 位小写十六进制）、`title`（文件名）、`format`（不含点的小写扩展名）和可选的 `language`。当前对 115 文件实时列出同目录字幕，按视频名、语言和强制字幕等标签匹配。手工添加后可重新获取，无需全库扫描。其他物理数据源返回空数组。字幕列表独立于视频预检和播放。
+
+选中后请求 `GET /api/v1/player/media-entries/:id/subtitles/:track`，其中 `track` 为字幕 ID、点和格式，例如 `<id>.srt`。成功时直接返回字幕字节。VobSub 配对文件只列出一项 `idx`，用同一 ID 分别请求 `.idx`、`.sub`。单独的文本 `.sub` 可直接选择。普通字幕上限 12 MiB，`.sup`、`.mks` 和 VobSub 配对中的 `.sub` 上限 128 MiB。文件变化后重新请求列表。
 
 #### Player 图片响应契约
 
@@ -1801,6 +1826,8 @@ MediaLibrary 的扫描器仍以只读索引为默认边界；目录写入必须�
 
 ### 目录诊断复核与升级兼容
 
+同一媒体库有未结束的文件操作时，队列可领取该库已登记的只读诊断任务。诊断读取已发布目录，提交结果前复核目录、规则和来源版本。文件整理仍需通过原有写入检查，预览与确认继续复核计划和文件事实。
+
 本地扫描与云端扫描成功时都记录完整发布事实，避免初次自动诊断漏触发。已保存的诊断代次与实际执行计划代次分开：普通扫描后仍可对剩余问题重新预览、人工识别和分类型提交；已经发出的旧预览与任务继续严格校验当前来源、代次、规则和文件事实。诊断提交事务内再次核对这些边界，不能让过期后台结果覆盖新目录。
 
 问题摘要、分类计数和分页列表统一由完整问题表投影；冲突按组计数，人工识别与修复后在同一事务更新。目录记录重复不等于真实文件重复，识别冲突也不直接回收：这两类只允许核对/跳过。预览及执行均验证来源路径和 Provider 身份，覆盖旧排队计划、无需移动的保留文件及伴随文件，防止同一实体同时进入保留和回收。
@@ -1917,6 +1944,10 @@ Server 本地库。一个下载任务只能绑定一个最终媒体库。远端 
 修改，避免历史任务恢复时漂移；名称、启停和可续签凭据仍可维护。新 Provider
 进入正式下载/存储能力时，必须同时实现 Node 适配，或明确显示不支持 Node。
 
+远端下载器确认完成后，Server 先保存 `completed_unverified`，再读取实际文件清单、校验并进入共享识别和 Transfer。文件核对失败保留原 provider 身份、冻结选集和追更占用，重试从原清单核对继续，页面显示“继续核对并入库”。文件导出准备属于正常等待，不消耗普通失败预算。
+
+Node 的 `downloader_category_export_v1` 能力支持下载任务内部的分类目录导出。原任务根保持固定，Manifest 仅凭同一 Server、下载器、任务、provider 身份以及成功 `set_category` 收据，定位到原任务根的一个分类子目录。导出复用原 operation key，恢复期间只读核对，不重新移动文件。没有该能力的旧 Node 仍可复用已有的完整导出，新的分类目录导出返回明确的节点升级提示。最终导出继续校验路径、普通文件、大小和 SHA-256，并遵守原选集范围。
+
 Node 安装只安装 `ohmycine-node`，不安装 qBittorrent、防火墙或反向代理。正式
 Server 可生成 Linux bash 或 Windows PowerShell 完整命令；命令先校验 RSA-3072
 签名清单和 installer SHA-256，再执行对应平台安装器。开发构建不生成伪官方命令。
@@ -1927,18 +1958,59 @@ Server 可生成 Linux bash 或 Windows PowerShell 完整命令；命令先校�
 
 摘要沿用列表的诊断任务、诊断代数和来源版本边界，不使用随后普通扫描的代数去替换诊断快照。跳过只保存在该用户本次诊断中，重载仍能从已处理列表撤销；原始诊断发现数不代表尚待用户处理的数量。读取失败返回错误，客户端必须显示不可用，不能替换成健康的零计数。概览仅为当前选中库读取小页摘要，不为每张媒体库卡产生额外查询。
 
-## TG 网盘站点
+## PanSou 网盘与磁力站点
 
-新增原生 `pansou_tg` 适配器，站点类型为 `cloud_share`。一个站点保存一种网盘类型和多个公开 TG 频道；当前通过 PanSou 搜索 115 分享，统一进入搜索、订阅和现有分享转存入库链路。网盘账号、接收目录、执行位置沿用 115 下载器，协议和配置方式见 [TG 网盘站点](../deployment/tg-cloud-sites.md)。
+原生 `pansou_tg` 保留 `cloud_share` 站点身份，默认聚合 TG 和实例已启用插件。频道支持仅自定义或默认追加；当前用户可用网盘决定自动类型集合，始终包含磁力。每条结果分别保存真实的分享或 BT 来源，推荐、预览、订阅和最终提交共同使用该事实；夸克只提供分享转存，不提供云离线。搜索使用有界结果快照翻页，旧客户端通过能力协商继续接收可识别类型。配置与接口详见 [PanSou 网盘与磁力](../deployment/tg-cloud-sites.md)。
 
 ## 来源感知下载路由
+
+订阅通过可选 `filters.acquisition_preference` 冻结资源获取顺序：新默认 `transfer_first` 先选择符合实际缺集及质量/字幕约束且路线可执行的分享，再选择其他渠道；旧快照省略该字段时保持原顺序。来源 tier 在有界准备及 greedy 覆盖比较之前生效，接受后按剩余实际文件重新收窄，不改变未知写入的占用和停止回退规则。独立全局默认使用既有权限及 revision CAS，仅影响新表单。
+
+提供方只通过中立可选错误合同报告真实本地冷却截止，115 从受保护的 backoff/circuit 状态读取；业务层不解析文案或周期猜时间。FollowRun 持久化安全期限和原因，当前列表按 owner/订阅/revision/lifecycle/LastRunID 批量投影，历史保留自己的事实。网页当前倒计时共用一个时钟，运行历史显示记录时间及截止事实；列表读取不访问提供方，到时不自动重发。普通 PanSou `received` 是正常状态，只有实际失败/截断等进入警告。字段、迁移及兼容细节见 [Follow 等待与来源偏好](../api/follow-wait-and-preference.md)。
 
 下载器通过 `sort_order,id` 形成管理员可调整的全局顺序。站点搜索结果的来源由 Server 保存的站点和用户绑定结果令牌决定：PT 固定首个可用 qBittorrent，115 分享固定首个可转存的 115 下载器；公开 BT 在所选目标库上按顺序检查兼容下载器，只有明确未创建任务的提交拒绝才尝试下一个。任务建立后不换下载器。手动入库优先选媒体库列表中排序最靠前且可路由的库，切换目标库会重新计算。订阅从下一次运行起按每条结果选路，旧版固定下载器快照会读取为来源优先策略，已有任务的路线保持冻结。
 
 Server 管理网页调用 `POST /api/v1/sites/routes/recommend` 和 `POST /api/v1/follows/routes/preview`；Player 使用 `POST /api/v1/player/discovery/routes/recommend` 和 `POST /api/v1/player/discovery/follows/routes/preview`。推荐只返回当前用户可见的安全路线信息，不返回站点凭据或下载来源；最终提交再次校验。管理员可通过 `PUT /api/v1/downloaders/order` 提交完整下载器顺序。新的订阅写入使用版本 2 的 `routing_policy=source_priority`，旧版固定 `downloader_id` 写入收到明确的升级错误。
 
-Torznab 站点可单独使用 HTTP 或 HTTPS，其他站点仍按原有 HTTPS 规则。连接测试对根地址先探测 `/api`，仅在 404 时回退到 Jackett 的 Torznab 汇总路径。搜索时，根地址及显式 Jackett 全部索引器地址优先访问与 Jackett 网页相同的 `/api/v2.0/indexers/all/results` 手动搜索接口，按上游顺序分成每页 100 条；该接口不存在（404/405）才走原 Torznab XML 接口。其他显式 Torznab/Prowlarr API 路径维持原状。Jackett 网页自身可能返回不相关标题，因此此模式保留原始结果；通用 Torznab XML 仍按标题过滤。下载地址继续限制为同协议、同主机，来源中的 API Key 不保留在结果身份内，取种时使用已加密配置中的 Key。HTTP 的 API Key 会明文传输，站点表单向管理员提示这一点。
+可配置的 Torznab 和 PanSou 服务地址支持 HTTP/HTTPS、Docker 服务名、IP 与自定义端口；HTTPS 仍校验证书。其他适配器继续执行各自已有的来源合同。连接测试对根地址先探测 `/api`，仅在 404 时回退到 Jackett 的 Torznab 汇总路径。搜索时，根地址及显式 Jackett 全部索引器地址优先访问与 Jackett 网页相同的 `/api/v2.0/indexers/all/results` 手动搜索接口，按上游顺序分成每页 100 条；该接口不存在（404/405）才走原 Torznab XML 接口。其他显式 Torznab/Prowlarr API 路径维持原状。Jackett 网页自身可能返回不相关标题，因此此模式保留原始结果；通用 Torznab XML 仍按标题过滤。下载地址继续限制为同协议、同主机，来源中的 API Key 不保留在结果身份内，取种时使用已加密配置中的 Key。HTTP 的 API Key 会明文传输，站点表单向管理员提示这一点。
 
 ## 插件原生本地离线合同
 
 Server 0.1.1 新增 Runtime op20 和 Player offline-plan/offline-assets 路由，控制清单有界展开，媒体由 Player 下载到本地，不创建 Server 入库任务。详细请求、响应、授权及限制见 [插件原生离线下载](28-plugin-native-offline.md)。
+
+
+## 慢速站点与同站渐进结果
+
+搜索请求、限速等待、站点聚合及整轮搜索采用独立预算；历史连接超时保留，Torznab缺省搜索请求为120秒。网页与Player入库通过可选progress_version=2接收同一站点已校验的累计快照和真实阶段，晚期失败保留已发结果。未协商客户端、JSON及Follow每站只消费最终组；Follow搜索未完成不能保存正常no_match。配置迁移、SSE兼容字段、claim生命周期和字节上限见[慢速站点搜索与渐进结果](30-progressive-site-search.md)。
+
+## 入库任务与已有媒体导航
+
+Player 的入库查询、分页列表在同一只读事务中核对任务所有者、资源权限和有效媒体目录。可选 `catalog_target: {library_id, work_token}` 只指向当前用户可读、启用的目标库中的真实作品，既有剧集可以在下一集排队、下载或失败时继续打开；该字段不代表本次任务已完成，也不替代普通目录和播放授权。
+
+本次完成需要同一个下载、转存及其队列所有者，已结算的物理操作凭证、完整成功文件数、所有视频的有效目录成员，以及成功 `transfer_batch` 的原始发布凭证。发布事务在私密 checkpoint 写入带版本和显式零值的 `acquisition_publication_scope`，绑定库、source epoch、来源根生命周期与来源指纹。根切走再切回、来源连接代际变化、缺成员及旧凭证均不能按同名作品推断成功。普通作品排除或恢复不改变来源根生命周期。
+
+物理操作完成但目录尚未发布时返回 `import/publishing`；旧任务已有发布时间却缺少完整原证据时，兼容该状态并返回固定安全码 `acquisition_publication_unverified`，界面显示“入库结果待核对”。不会伪造发布、重放云操作或重新扫描，已有授权作品仍可独立导航。媒体库分类只包含真实分类，入库过程留在任务和条目状态中。
+
+
+## 实际资源清单与选择获取合同
+
+资源搜索先由Server统一检查115／夸克分享、原始种子或磁力元数据，再把实际文件交给共享媒体识别与选择器。公开接口是成对的 Session／Player `POST /discovery/content-preview` 和 `POST /discovery/content-selection`，完整路径与请求／响应见 [资源内容与洗版OpenAPI](../api/resource-content.openapi.json)。Provider内部ID、原始索引、tracker和凭据不作为浏览器权限；浏览器只持有短期不透明凭证。
+
+只读检查与最终获取分离。BT元数据解析不依赖下载器或Node在线；授权关联允许读取分享时，不因缺少接收目录拒绝纯读取。自动PanSou来源筛选和最终转存仍检查可用接收器、目标库、账号范围与能力。获取时冻结实际子集及摘要，原始种子info字节保持不变，只把计划交给选定执行器；不把files选择模式降级为整包获取。
+
+单电影／单集洗版是同一获取链的替换意图。持久记录捕获的旧版本、确切新导入与目录／产物完成证据，先保留两个版本，再通过Storage声明的回收能力处理本次旧文件及独占字幕。未知写结果只核对原操作，重启或授权刷新不改变任务身份；无法回收时提前说明，不永久删除代替回收。
+
+选集与普通下载的原生归属双向隔离。普通入口不能通过同hash重复提交、按标签查询或取消操作采用受管选集；创建前的“不存在”证据必须是完整有效的原生响应，缺字段和`null`不是空列表。115在同一加密操作账本中为普通已知BT写入建立临时资源占用，明确确认后用CAS释放，未知结果继续核对原操作；其本机单计划wanted的独占声明仍保留，不能据此宣称支持可变选集合并或远端wanted。旧Node的普通115操作在Server发放授权前受同一资源占用约束，不把未持有该账本的Node当作归属权威。
+
+
+精确选集由可选执行接口承担：普通任务客户端负责持久任务身份，`SelectiveFilesClient`负责单计划输出与控制，`SelectionGroupClient`负责受管同资源引用的原生选择合并。是否支持文件选择、共享选择、云分享接收、远程执行和回收分别声明，不能因实现一个接口就默认其它能力也可用。qB原始种子保持不变，停止提交后映射原生索引、设置并读回优先级，再开始下载；每个引用只交付自己的文件。受管源清理由既有做种／整理流程核对消费者和代际后执行，不递归删除未知文件。
+
+115当前精确BT路线是v1单计划wanted，使用独立的加密提供方操作收据和账号级资源占用。它支持本次冻结子集，尚不声明同hash增量union或Node远程wanted；旧记录、已知不完整提交及跨Connection账号冲突必须按原收据恢复。115／夸克分享转存继续走真实文件叶子的独立能力。旧Quark收据、密文purpose与观察屏障不迁移到新表。
+
+Node通过`selective_files_v1`及`selective_files_union_v1`协商，旧Node在提交前排除。私有种子来源加密，临时密钥只经封装授权传送；刷新授权不改变原操作身份。Node的总并发限制实际提供方／上传／校验／导出工作，保留取消控制通路；它不代表外部qB进程的带宽限制。
+
+新订阅默认优先简体中文、其次繁体中文；未确认字幕仍允许下载并提示。全局默认和逐订阅均可改为忽略／优先／必须，语言顺序保存在各自快照；没有字幕字段的旧订阅保留原忽略行为。默认值编辑采用revision比较更新，不回写已存在的订阅。
+
+## 统一离线生命周期与下载器准入
+
+云端离线采用 source-aware capability、原始持久 dispatch/accepted clock、30 分钟绝对期限、精确 required-goal 完成和 keep-output 控制。下载器 admission 与 Job lease 分开，独立对象并发默认 2；正常进度/metadata/重连使用有界观察，旧历史占用通过原任务只读核对收敛。失败历史与显示行分离，手动单次确认与 Follow 路线跳过共享同一 Submit 守卫。Node 使用 cloud_offline_lifecycle_v1，旧 accepted plan0 保持原授权自然结算；详细合同见 [云端离线获取](../api/offline-acquisition.md)。

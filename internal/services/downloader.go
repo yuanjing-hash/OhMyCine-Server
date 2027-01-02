@@ -14,6 +14,7 @@ import (
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/nodeprotocol"
 	"gorm.io/gorm"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -41,6 +42,7 @@ func NewDownloaderService(db *gorm.DB, audit *AuditService, credentials *credent
 }
 
 type DownloaderInput struct {
+	MaxConcurrentDownloads *int
 	Name                   string
 	Type                   string
 	BaseURL                string
@@ -57,6 +59,7 @@ type DownloaderInput struct {
 }
 
 type UpdateDownloaderInput struct {
+	MaxConcurrentDownloads *int
 	Name                   *string
 	BaseURL                *string
 	Username               *string
@@ -81,6 +84,7 @@ type DownloaderHealth struct {
 }
 
 type DownloaderSummary struct {
+	MaxConcurrentDownloads      int                      `json:"max_concurrent_downloads"`
 	ID                          string                   `json:"id"`
 	SortOrder                   int                      `json:"sort_order"`
 	Name                        string                   `json:"name"`
@@ -104,6 +108,38 @@ type DownloaderSummary struct {
 	NodeName                    string                   `json:"node_name,omitempty"`
 	DownloaderSaveRoot          string                   `json:"downloader_save_root,omitempty"`
 	NodeMountRoot               string                   `json:"node_mount_root,omitempty"`
+}
+
+// DownloaderOption is an enabled receiver usable by the current actor. It does
+// not include connection configuration, provider paths or management health.
+type DownloaderOption struct {
+	ID                string                   `json:"id"`
+	Name              string                   `json:"name"`
+	Type              string                   `json:"type"`
+	Capabilities      downloadpkg.Capabilities `json:"capabilities"`
+	ExecutionLocation string                   `json:"execution_location"`
+}
+
+func canUseDownloader(actor Actor, record models.Downloader) bool {
+	return record.Enabled && actor.CanResource(authz.PermissionDownloadsCreate, models.AuthorizationResourceDownloader, record.ID)
+}
+
+func (s *DownloaderService) Options(ctx context.Context, actor Actor) ([]DownloaderOption, error) {
+	if !actor.HasPermission(authz.PermissionDownloadsCreate) {
+		return nil, appError(CodePermissionDenied, "无权创建下载任务", nil)
+	}
+	var records []models.Downloader
+	if err := s.db.WithContext(ctx).Where("enabled = ?", true).Order("sort_order, id").Find(&records).Error; err != nil {
+		return nil, err
+	}
+	items := make([]DownloaderOption, 0, len(records))
+	for _, record := range records {
+		if !canUseDownloader(actor, record) {
+			continue
+		}
+		items = append(items, DownloaderOption{ID: record.ID, Name: record.Name, Type: record.Type, Capabilities: s.receiverCapabilities(ctx, actor, record), ExecutionLocation: normalizeExecutionLocation(record.ExecutionLocation)})
+	}
+	return items, nil
 }
 
 func (s *DownloaderService) List(actor Actor) ([]DownloaderSummary, error) {
@@ -132,6 +168,10 @@ func (s *DownloaderService) CreateContext(ctx context.Context, actor Actor, inpu
 	if !actor.Can(authz.PermissionDownloadersCreate) {
 		return DownloaderSummary{}, appError(CodePermissionDenied, "无权创建下载器", nil)
 	}
+	limit, err := validateDownloaderConcurrency(input.MaxConcurrentDownloads, 2)
+	if err != nil {
+		return DownloaderSummary{}, err
+	}
 	name, normalized, err := normalizeDownloaderName(input.Name)
 	if err != nil {
 		return DownloaderSummary{}, err
@@ -152,7 +192,7 @@ func (s *DownloaderService) CreateContext(ctx context.Context, actor Actor, inpu
 		}
 		switch providerType {
 		case models.DownloaderTypeQBittorrent:
-		case models.DownloaderTypePan115Offline:
+		case models.DownloaderTypePan115Offline, models.DownloaderTypeQuarkShare:
 			if input.AutoListenLifeEvents {
 				return DownloaderSummary{}, appError(CodeInvalidRequest, "节点 115 下载器暂不承接生活事件自动摄取", nil)
 			}
@@ -160,7 +200,7 @@ func (s *DownloaderService) CreateContext(ctx context.Context, actor Actor, inpu
 			if err != nil {
 				return DownloaderSummary{}, err
 			}
-			node, nodeErr := s.prepareNodeStorageDownloader(input.NodeID)
+			node, nodeErr := s.prepareNodeStorageDownloader(input.NodeID, providerType)
 			if nodeErr != nil {
 				return DownloaderSummary{}, nodeErr
 			}
@@ -175,7 +215,7 @@ func (s *DownloaderService) CreateContext(ctx context.Context, actor Actor, inpu
 		}
 	}
 	providerDirectoryID, providerDirectoryPath := "", ""
-	if providerType == models.DownloaderTypePan115Offline {
+	if isCloudShareDownloader(providerType) {
 		selection, resolveErr := s.resolveProviderDirectory(ctx, actor, storage, input.ProviderDirectoryToken)
 		if resolveErr != nil {
 			return DownloaderSummary{}, resolveErr
@@ -212,6 +252,7 @@ func (s *DownloaderService) CreateContext(ctx context.Context, actor Actor, inpu
 	capabilitiesJSON, _ := json.Marshal(capabilities)
 	now := time.Now().UTC()
 	record := models.Downloader{ID: id, OwnerID: actor.User.ID, Name: name, NameNormalized: normalized, Type: providerType, ExecutionLocation: executionLocation, BaseURL: baseURL, UsernameCiphertext: username, PasswordCiphertext: password, StorageID: storage, ProviderDirectoryID: providerDirectoryID, ProviderDirectoryPath: providerDirectoryPath, AutoListenLifeEvents: autoListen, Enabled: input.Enabled, CapabilitiesJSON: string(capabilitiesJSON), LastHealthStatus: "unknown", CreatedAt: now, UpdatedAt: now}
+	record.MaxConcurrentDownloads = limit
 	if binding != nil {
 		record.NodeID = &binding.NodeID
 		var node models.TransferNode
@@ -280,6 +321,11 @@ func (s *DownloaderService) UpdateContext(ctx context.Context, actor Actor, id s
 	if input.Enabled != nil {
 		record.Enabled = *input.Enabled
 	}
+	limit, err := validateDownloaderConcurrency(input.MaxConcurrentDownloads, record.MaxConcurrentDownloads)
+	if err != nil {
+		return DownloaderSummary{}, err
+	}
+	record.MaxConcurrentDownloads = limit
 	if normalizeExecutionLocation(record.ExecutionLocation) == models.NodeLocationRemote {
 		return s.updateNodeDownloader(ctx, actor, record, input, request)
 	}
@@ -289,7 +335,7 @@ func (s *DownloaderService) UpdateContext(ctx context.Context, actor Actor, id s
 			record.OwnerID = actor.User.ID
 		}
 	}
-	if record.Type == models.DownloaderTypePan115Offline && (input.StorageID != nil || input.ProviderDirectoryToken != nil) {
+	if isCloudShareDownloader(record.Type) && (input.StorageID != nil || input.ProviderDirectoryToken != nil) {
 		if input.StorageID == nil || input.ProviderDirectoryToken == nil {
 			return DownloaderSummary{}, appError(CodeDownloaderStorageRequired, "请选择完整的 115 离线下载目录", nil)
 		}
@@ -443,7 +489,7 @@ func (s *DownloaderService) client(id string) (models.Downloader, downloadpkg.Cl
 
 func (s *DownloaderService) clientFor(record models.Downloader) (downloadpkg.Client, error) {
 	if record.ExecutionLocation == models.NodeLocationRemote {
-		if record.Type == models.DownloaderTypePan115Offline {
+		if record.Type == models.DownloaderTypePan115Offline || record.Type == models.DownloaderTypeQuarkShare {
 			return s.nodeStorageProbeClient(record)
 		}
 		if record.Type != models.DownloaderTypeQBittorrent {
@@ -452,6 +498,40 @@ func (s *DownloaderService) clientFor(record models.Downloader) (downloadpkg.Cli
 		return s.nodeDownloaderClient(record, "", "")
 	}
 	config := downloadpkg.Config{BaseURL: record.BaseURL}
+	if caps, known := s.registry.Capabilities(record.Type); known && caps.NativeOffline {
+		namespace, err := s.verifiedOfflineAccount(record)
+		if err != nil {
+			return nil, err
+		}
+		config.OfflineAccountNamespace = namespace
+	}
+	if record.Type == models.DownloaderTypeQuarkShare {
+		if record.StorageID == nil || s.connections == nil {
+			return nil, appError(CodeDownloaderStorageUnavailable, "夸克分享接收目录不可用", nil)
+		}
+		var storage models.Storage
+		if err := s.db.First(&storage, *record.StorageID).Error; err != nil || !storage.Enabled || storage.Type != models.StorageTypeQuark || storage.ConnectionID == nil {
+			return nil, appError(CodeDownloaderStorageUnavailable, "夸克分享接收目录不可用", err)
+		}
+		_, driver, err := s.connections.driver(*storage.ConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		share, ok := driver.(cloudpkg.ShareBrowseDriver)
+		if !ok || !driver.Capabilities().ShareReceive || !driver.Capabilities().CreateDirectory {
+			return nil, appError(CodeDownloaderUnavailable, "夸克连接尚未完成文件管理授权及共同目录验证", nil)
+		}
+		directoryID := strings.TrimSpace(record.ProviderDirectoryID)
+		if directoryID == "" {
+			directoryID = storage.RootPath
+		}
+		config.ShareDriver, config.ProviderStorageRootID, config.ProviderDirectoryID = share, storage.RootPath, directoryID
+		config.ProviderStorageRootPath, config.ProviderDirectoryPath = storage.RootDisplayPath, record.ProviderDirectoryPath
+		if strings.TrimSpace(config.ProviderDirectoryPath) == "" {
+			config.ProviderDirectoryPath = "/"
+		}
+		return s.registry.Build(record.Type, config)
+	}
 	if record.Type == models.DownloaderTypePan115Offline {
 		if record.StorageID == nil || s.connections == nil {
 			return nil, appError(CodeDownloaderStorageUnavailable, "115 离线下载目录不可用", nil)
@@ -472,6 +552,11 @@ func (s *DownloaderService) clientFor(record models.Downloader) (downloadpkg.Cli
 		if directoryID == "" {
 			directoryID = storage.RootPath
 		}
+		namespace, namespaceErr := s.verifiedOfflineAccount(record)
+		if namespaceErr != nil {
+			return nil, namespaceErr
+		}
+		config.OfflineAccountNamespace = namespace
 		config.CloudDriver, config.ProviderStorageRootID, config.ProviderDirectoryID = native, strings.TrimSpace(storage.RootPath), directoryID
 		client, err := s.registry.Build(record.Type, config)
 		if err != nil {
@@ -500,7 +585,7 @@ func (s *DownloaderService) validateDownloaderConfig(providerType, rawURL, usern
 	if providerType == models.DownloaderTypeFake {
 		return "", nil, nil
 	}
-	if providerType == models.DownloaderTypePan115Offline {
+	if isCloudShareDownloader(providerType) {
 		if rawURL != "" || username != "" || password != "" {
 			return "", nil, appError(CodeInvalidRequest, "115 离线下载器复用数据源凭据，无需填写地址或账号密码", nil)
 		}
@@ -508,7 +593,7 @@ func (s *DownloaderService) validateDownloaderConfig(providerType, rawURL, usern
 			return "", nil, appError(CodeDownloaderStorageRequired, "请选择 115 离线下载目录", nil)
 		}
 		var storage models.Storage
-		if err := s.db.First(&storage, *storageID).Error; err != nil || !storage.Enabled || storage.Type != models.StorageTypePan115 || storage.ConnectionID == nil {
+		if err := s.db.First(&storage, *storageID).Error; err != nil || !storage.Enabled || storage.Type != shareStorageType(providerType) || storage.ConnectionID == nil {
 			return "", nil, appError(CodeDownloaderStorageUnavailable, "115 离线下载目录不可用", err)
 		}
 		return "", &storage.ID, nil
@@ -607,7 +692,7 @@ func (s *DownloaderService) validateLifeEventDirectory(ctx context.Context, excl
 
 func (s *DownloaderService) resolveProviderDirectory(ctx context.Context, actor Actor, storageID *uint, token string) (ProviderDirectorySelection, error) {
 	if storageID == nil || strings.TrimSpace(token) == "" {
-		return ProviderDirectorySelection{}, appError(CodeDownloaderStorageRequired, "请浏览并选择 115 离线下载目录", nil)
+		return ProviderDirectorySelection{}, appError(CodeDownloaderStorageRequired, "请浏览并选择网盘下载目录", nil)
 	}
 	if s.connections == nil {
 		return ProviderDirectorySelection{}, appError(CodeDownloaderStorageUnavailable, "115 离线下载目录不可用", nil)
@@ -617,7 +702,7 @@ func (s *DownloaderService) resolveProviderDirectory(ctx context.Context, actor 
 		return ProviderDirectorySelection{}, err
 	}
 	if len(selection.ProviderID) > 128 || len(selection.RelativeRoot) > 2048 {
-		return ProviderDirectorySelection{}, appError(CodeDirectoryTokenInvalid, "115 离线下载目录无效", nil)
+		return ProviderDirectorySelection{}, appError(CodeDirectoryTokenInvalid, "网盘下载目录无效", nil)
 	}
 	return selection, nil
 }
@@ -635,9 +720,18 @@ func normalizeDownloaderName(input string) (string, string, error) {
 
 func downloaderPurpose(id, field string) string { return "downloader:" + id + ":" + field }
 
-func (s *DownloaderService) summary(actor Actor, record models.Downloader) DownloaderSummary {
+func (s *DownloaderService) receiverCapabilities(ctx context.Context, actor Actor, record models.Downloader) downloadpkg.Capabilities {
 	var capabilities downloadpkg.Capabilities
 	_ = json.Unmarshal([]byte(record.CapabilitiesJSON), &capabilities)
+	if isCloudShareDownloader(record.Type) {
+		_, err := s.configuredShareReceiver(ctx, record)
+		capabilities.ShareReceive = err == nil && actor.CanResource(authz.PermissionDownloadsCreate, models.AuthorizationResourceDownloader, record.ID)
+	}
+	return capabilities
+}
+
+func (s *DownloaderService) summary(actor Actor, record models.Downloader) DownloaderSummary {
+	capabilities := s.receiverCapabilities(context.Background(), actor, record)
 	name := ""
 	var defaultLibraryID *uint
 	defaultLibraryName := ""
@@ -667,7 +761,7 @@ func (s *DownloaderService) summary(actor Actor, record models.Downloader) Downl
 		downloaderSaveRoot, nodeMountRoot = binding.DownloaderSaveRoot, binding.NodeMountRoot
 	}
 	location := normalizeExecutionLocation(record.ExecutionLocation)
-	return DownloaderSummary{ID: record.ID, SortOrder: record.SortOrder, Name: record.Name, Type: record.Type, BaseURL: baseURL, Enabled: record.Enabled, UsernameConfigured: usernameConfigured, PasswordConfigured: passwordConfigured, Capabilities: capabilities, Health: DownloaderHealth{Status: record.LastHealthStatus, Version: record.LastHealthVersion, ErrorCode: record.LastHealthErrorCode, LastChecked: record.LastHealthCheckedAt}, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, StorageID: record.StorageID, StorageName: name, ProviderDirectoryPath: record.ProviderDirectoryPath, AutoListenLifeEvents: record.AutoListenLifeEvents, LifeEventDefaultLibraryID: defaultLibraryID, LifeEventDefaultLibraryName: defaultLibraryName, ExecutionLocation: location, NodeID: record.NodeID, NodeName: record.NodeName, DownloaderSaveRoot: downloaderSaveRoot, NodeMountRoot: nodeMountRoot}
+	return DownloaderSummary{MaxConcurrentDownloads: record.MaxConcurrentDownloads, ID: record.ID, SortOrder: record.SortOrder, Name: record.Name, Type: record.Type, BaseURL: baseURL, Enabled: record.Enabled, UsernameConfigured: usernameConfigured, PasswordConfigured: passwordConfigured, Capabilities: capabilities, Health: DownloaderHealth{Status: record.LastHealthStatus, Version: record.LastHealthVersion, ErrorCode: record.LastHealthErrorCode, LastChecked: record.LastHealthCheckedAt}, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, StorageID: record.StorageID, StorageName: name, ProviderDirectoryPath: record.ProviderDirectoryPath, AutoListenLifeEvents: record.AutoListenLifeEvents, LifeEventDefaultLibraryID: defaultLibraryID, LifeEventDefaultLibraryName: defaultLibraryName, ExecutionLocation: location, NodeID: record.NodeID, NodeName: record.NodeName, DownloaderSaveRoot: downloaderSaveRoot, NodeMountRoot: nodeMountRoot}
 }
 
 // Reorder replaces the complete global order so an actor cannot silently move
@@ -764,4 +858,84 @@ func downloaderConstraintError(err error) error {
 		return appError(CodeDownloaderNameConflict, "下载器名称已存在", err)
 	}
 	return appError(CodeConflict, "下载器配置冲突", err)
+}
+
+func validateDownloaderConcurrency(input *int, current int) (int, error) {
+	if input != nil {
+		current = *input
+	} else if current == 0 {
+		current = 2
+	}
+	if current < 1 || current > 64 {
+		return 0, appError(CodeInvalidRequest, "下载器并发数必须为 1 到 64", nil)
+	}
+	return current, nil
+}
+
+func (s *DownloaderService) requireOfflineLifecycleNode(record models.Downloader) error {
+	if normalizeExecutionLocation(record.ExecutionLocation) != models.NodeLocationRemote {
+		return nil
+	}
+	if record.NodeID == nil {
+		return appError(CodeDownloaderUnavailable, "节点离线来源不可用", nil)
+	}
+	var node models.TransferNode
+	if err := s.db.Select("id", "capabilities_json").First(&node, "id = ?", *record.NodeID).Error; err != nil {
+		return err
+	}
+	var caps nodeprotocol.Capabilities
+	if json.Unmarshal([]byte(node.CapabilitiesJSON), &caps) != nil || !caps.Has(nodeprotocol.CapabilityCloudOfflineLifecycleV1) {
+		return appError(CodeTransferRouteUnsupported, "请先升级传输节点：当前节点缺少云端离线限时与保留文件取消能力", nil)
+	}
+	return nil
+}
+
+func (s *DownloadService) validateOfflineSourcePreview(record models.Downloader, kind string) error {
+	if kind != downloadpkg.SourceURL && kind != downloadpkg.SourceTorrent || s.downloader == nil {
+		return nil
+	}
+	caps, known := s.downloader.registry.Capabilities(record.Type)
+	if !known || !caps.NativeOffline {
+		return nil
+	}
+	return s.downloader.requireOfflineLifecycleNode(record)
+}
+
+// verifiedOfflineAccount is the downloader factory account resolver. Provider
+// credential semantics stay at this boundary; shared offline policy consumes
+// only the stable namespace and rechecks the same factory authority.
+func (s *DownloaderService) verifiedOfflineAccount(record models.Downloader) (string, error) {
+	if record.StorageID == nil {
+		return "", nil
+	}
+	var storage models.Storage
+	if err := s.db.First(&storage, *record.StorageID).Error; err != nil {
+		return "", err
+	}
+	if storage.ConnectionID == nil {
+		return "", nil
+	}
+	var connection models.Connection
+	if err := s.db.First(&connection, *storage.ConnectionID).Error; err != nil {
+		return "", err
+	}
+	account := connection.AccountID
+	if connection.Provider == cloudpkg.ProviderPan115 {
+		secrets := s.credentials
+		if s.connections != nil && s.connections.credentials != nil {
+			secrets = s.connections.credentials
+		}
+		if secrets == nil {
+			return "", appError(CodeConnectionUnavailable, "离线来源凭据不可用", nil)
+		}
+		cookie, err := secrets.Decrypt(connectionPurpose(connection.ID, connection.Provider), connection.CredentialCiphertext)
+		if err != nil {
+			return "", err
+		}
+		account, err = credentialOfflineAccount(connection, cookie)
+		if err != nil {
+			return "", err
+		}
+	}
+	return offlineAccountNamespace(connection.Provider, account), nil
 }

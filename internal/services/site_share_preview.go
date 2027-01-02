@@ -16,8 +16,7 @@ import (
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
-	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/pan115"
-	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/quark"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/site/builtin"
 	"gorm.io/gorm"
 )
@@ -30,6 +29,7 @@ type SiteSharePreviewEntry struct {
 	Size  int64  `json:"size"`
 }
 type SiteSharePreviewSummary struct {
+	ShareAnalysis   *SiteShareAnalysis      `json:"share_analysis,omitempty"`
 	ShareValidation *SiteShareValidation    `json:"share_validation,omitempty"`
 	Token           string                  `json:"token"`
 	Entries         []SiteSharePreviewEntry `json:"entries"`
@@ -43,6 +43,11 @@ type siteSharePreview struct {
 	ExpiresAt                                    time.Time
 	Entries                                      map[string]cloud.ShareTreeItem
 	SubmissionDigest                             string
+	IdentityDigest                               string
+	AuthorizationScope                           string
+	Summary                                      SiteSharePreviewSummary
+	AnalysisFiles                                []siteShareAnalyzedFile
+	Automatic                                    bool
 }
 
 func sharePreviewExpired() error {
@@ -52,16 +57,16 @@ func sharePreviewExpired() error {
 // Bind only relevant configuration, excluding probe timestamps and health updates.
 func sharePreviewConfig(db *gorm.DB, downloaderID string) (string, uint, error) {
 	var d models.Downloader
-	if err := db.First(&d, "id = ?", downloaderID).Error; err != nil || !d.Enabled || d.Type != models.DownloaderTypePan115Offline || d.StorageID == nil {
-		return "", 0, appError(CodeDownloaderUnavailable, "请选择已启用的 115 下载器", nil)
+	if err := db.First(&d, "id = ?", downloaderID).Error; err != nil || !d.Enabled || !isCloudShareDownloader(d.Type) || d.StorageID == nil {
+		return "", 0, appError(CodeDownloaderUnavailable, "请选择已启用的网盘分享接收器", nil)
 	}
 	var storage models.Storage
-	if err := db.First(&storage, *d.StorageID).Error; err != nil || !storage.Enabled || storage.Type != models.StorageTypePan115 || storage.ConnectionID == nil {
-		return "", 0, appError(CodeDownloaderStorageUnavailable, "下载器的 115 数据源不可用", nil)
+	if err := db.First(&storage, *d.StorageID).Error; err != nil || !storage.Enabled || storage.Type != shareStorageType(d.Type) || storage.ConnectionID == nil {
+		return "", 0, appError(CodeDownloaderStorageUnavailable, "下载器的网盘数据源不可用", nil)
 	}
 	var connection models.Connection
-	if err := db.First(&connection, *storage.ConnectionID).Error; err != nil || !connection.Enabled || connection.Provider != cloud.ProviderPan115 {
-		return "", 0, appError(CodeConnectionUnavailable, "下载器绑定的 115 连接不可用", nil)
+	if err := db.First(&connection, *storage.ConnectionID).Error; err != nil || !connection.Enabled || connection.Provider != storage.Type {
+		return "", 0, appError(CodeConnectionUnavailable, "下载器绑定的网盘连接不可用", nil)
 	}
 	raw, _ := json.Marshal([]any{d.ID, d.OwnerID, d.ExecutionLocation, d.NodeID, d.ProviderDirectoryID, storage.ID, storage.RootPath, connection.ID, connection.Revision})
 	sum := sha256.Sum256(raw)
@@ -78,6 +83,9 @@ func (s *SiteService) sharePreviewClaim(ctx context.Context, actor Actor, token 
 	}
 	if !actor.CanResource(authz.PermissionDiscoveryRead, models.AuthorizationResourceSite, uintID(claim.SiteID)) {
 		return claim, appError(CodePermissionDenied, "无权访问这个站点", nil)
+	}
+	if claim.AuthorizationScope != "" && claim.AuthorizationScope != discoveryAuthorizationScope(actor) {
+		return claim, sharePreviewExpired()
 	}
 	var site models.Site
 	if err := s.db.WithContext(ctx).First(&site, claim.SiteID).Error; err != nil {
@@ -109,6 +117,14 @@ func (s *SiteService) acquireSharePreview(ctx context.Context) (func(), error) {
 }
 
 func (s *SiteService) PreviewShare(ctx context.Context, actor Actor, resultToken, downloaderID string, requests ...RequestContext) (SiteSharePreviewSummary, error) {
+	request := RequestContext{}
+	if len(requests) > 0 {
+		request = requests[0]
+	}
+	return s.previewShare(ctx, actor, resultToken, downloaderID, false, request)
+}
+
+func (s *SiteService) previewShare(ctx context.Context, actor Actor, resultToken, downloaderID string, reuse bool, request RequestContext) (SiteSharePreviewSummary, error) {
 	var summary SiteSharePreviewSummary
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -116,15 +132,21 @@ func (s *SiteService) PreviewShare(ctx context.Context, actor Actor, resultToken
 	if err != nil {
 		return summary, err
 	}
-	raw, _, err := pan115.NormalizeShareLink(claim.TorrentID, "")
+	raw, provider, _, err := normalizeCloudShare(claim.TorrentID)
 	if err != nil {
 		return summary, appError(CodeDownloadSourceInvalid, "分享地址无效", nil)
 	}
-	request := RequestContext{}
-	if len(requests) > 0 {
-		request = requests[0]
+	if provider+"_share" != claimCloudSource(claim) {
+		return summary, appError(CodeDownloadSourceInvalid, "分享来源凭证不一致", nil)
 	}
-	entries, digest, validation, err := s.inspectResultShare(ctx, actor, claim, raw, downloaderID, true, request)
+	if reuse {
+		release, err := s.acquireShareAnalysis(ctx, uintID(actor.User.ID)+":"+shareSourceDigest(raw)+":"+downloaderID)
+		if err != nil {
+			return summary, err
+		}
+		defer release()
+	}
+	entries, digest, validation, cached, err := s.shareAnalysisTree(ctx, actor, claim, raw, downloaderID, reuse, request)
 	if err != nil {
 		return summary, err
 	}
@@ -135,11 +157,14 @@ func (s *SiteService) PreviewShare(ctx context.Context, actor Actor, resultToken
 	if err != nil || current != digest {
 		return summary, sharePreviewExpired()
 	}
-	expiry := s.now().Add(5 * time.Minute)
+	expiry := s.now().Add(ptResultTTL)
 	if claim.ExpiresAt.Before(expiry) {
 		expiry = claim.ExpiresAt
 	}
-	frozen := siteSharePreview{ActorID: actor.User.ID, ResultToken: strings.TrimSpace(resultToken), DownloaderID: downloaderID, ConfigDigest: digest, URL: raw, ExpiresAt: expiry, Entries: make(map[string]cloud.ShareTreeItem, len(entries))}
+	if cached != nil && cached.ExpiresAt.Before(expiry) {
+		expiry = cached.ExpiresAt
+	}
+	frozen := siteSharePreview{ActorID: actor.User.ID, ResultToken: strings.TrimSpace(resultToken), DownloaderID: downloaderID, ConfigDigest: digest, URL: raw, ExpiresAt: expiry, Entries: make(map[string]cloud.ShareTreeItem, len(entries)), IdentityDigest: shareAnalysisIdentityDigest(claim), AuthorizationScope: discoveryAuthorizationScope(actor), Automatic: reuse}
 	summary = SiteSharePreviewSummary{ShareValidation: &validation, Token: uuid.NewString(), ExpiresAt: expiry, Entries: make([]SiteSharePreviewEntry, 0, len(entries))}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].RelativePath < entries[j].RelativePath })
 	for _, item := range entries {
@@ -166,6 +191,38 @@ func (s *SiteService) PreviewShare(ctx context.Context, actor Actor, resultToken
 			}
 		}
 	}
+	if cached != nil && cached.IdentityDigest == frozen.IdentityDigest {
+		rawAnalysis, _ := json.Marshal(cached.Summary.ShareAnalysis)
+		_ = json.Unmarshal(rawAnalysis, &summary.ShareAnalysis)
+		tokens := map[string]string{}
+		for _, entry := range summary.Entries {
+			tokens[entry.Path] = entry.Token
+		}
+		for _, file := range cached.AnalysisFiles {
+			file.Token = tokens[file.Path]
+			frozen.AnalysisFiles = append(frozen.AnalysisFiles, file)
+		}
+	} else {
+		summary.ShareAnalysis, frozen.AnalysisFiles = s.analyzeShareEntries(ctx, actor, claim, summary.Entries)
+	}
+	summary.ShareAnalysis.CheckedAt = validation.CheckedAt
+	summary.ShareAnalysis.ExpiresAt = &expiry
+	summary.ShareAnalysis.DownloaderID = downloaderID
+	if err := ctx.Err(); err != nil {
+		return SiteSharePreviewSummary{}, err
+	}
+	currentClaim, err := s.sharePreviewClaim(ctx, actor, resultToken)
+	if err != nil {
+		return SiteSharePreviewSummary{}, err
+	}
+	if shareAnalysisIdentityDigest(currentClaim) != frozen.IdentityDigest {
+		return SiteSharePreviewSummary{}, sharePreviewExpired()
+	}
+	current, _, err = sharePreviewConfig(s.db.WithContext(ctx), downloaderID)
+	if err != nil || current != digest {
+		return SiteSharePreviewSummary{}, sharePreviewExpired()
+	}
+	frozen.Summary = summary
 	s.vaultMu.Lock()
 	defer s.vaultMu.Unlock()
 	if s.sharePreviews == nil {
@@ -177,6 +234,18 @@ func (s *SiteService) PreviewShare(ctx context.Context, actor Actor, resultToken
 		}
 	}
 	if len(s.sharePreviews) >= 32 {
+		oldest := ""
+		var expiry time.Time
+		for token, saved := range s.sharePreviews {
+			if saved.Automatic && saved.SubmissionDigest == "" && (oldest == "" || saved.ExpiresAt.Before(expiry)) {
+				oldest, expiry = token, saved.ExpiresAt
+			}
+		}
+		if oldest != "" {
+			delete(s.sharePreviews, oldest)
+		}
+	}
+	if len(s.sharePreviews) >= 32 {
 		return SiteSharePreviewSummary{}, appError(CodeSiteUnavailable, "分享预览较多，请稍后重试", nil)
 	}
 	s.sharePreviews[summary.Token] = frozen
@@ -184,10 +253,10 @@ func (s *SiteService) PreviewShare(ctx context.Context, actor Actor, resultToken
 }
 func sharePreviewProviderError(err error) error {
 	code, _ := cloud.ErrorInfo(err)
-	message := "暂时无法读取 115 分享，请稍后重试"
+	message := "暂时无法读取网盘分享，请稍后重试"
 	switch code {
 	case cloud.CodeShareExpired:
-		message = "分享已失效或已被取消"
+		message = "分享已过期、失效或被取消，请更换有效分享后重新入库"
 	case cloud.CodeSharePassword:
 		message = "分享提取码有误，请核对原帖后重新搜索"
 	case cloud.CodeAuthExpired, cloud.CodeCookieInvalid:
@@ -202,8 +271,24 @@ func sharePreviewProviderError(err error) error {
 		message = "分享内没有可读取的文件"
 	case cloud.CodeShareTooLarge:
 		message = "分享内容过多，暂时无法完整预览，请选择更小的分享"
+	case quark.CodeAuth:
+		message = "夸克授权已失效，请在连接管理中重新授权"
+	case quark.CodeLimited:
+		message = "夸克请求受到限制，正在冷却，请稍后重试"
+	case quark.CodeProof, quark.CodeIdentity:
+		message = "夸克授权与受管目录无法对应，请重新验证连接的共同目录"
+	case quark.CodeInvalid, quark.CodeIncomplete, "quark_share_invalid":
+		message = "夸克分享返回的内容不完整，暂时无法安全预览"
+	case "quark_share_password_invalid":
+		message = "夸克分享提取码无效，请核对原帖"
+	case "quark_share_too_large":
+		message = "夸克分享内容过多，请选择更小的分享"
 	}
-	return appError(code, message, nil)
+	safe := appError(code, message, nil)
+	if until, reason, ok := cloud.RetryTiming(err); ok {
+		return cloud.WithRetryNotBefore(safe, until, reason)
+	}
+	return safe
 }
 func (s *SiteService) resolveSharePreview(ctx context.Context, actor Actor, token string) (siteSharePreview, error) {
 	s.vaultMu.Lock()
@@ -212,11 +297,18 @@ func (s *SiteService) resolveSharePreview(ctx context.Context, actor Actor, toke
 	if !ok || preview.ActorID != actor.User.ID || !preview.ExpiresAt.After(s.now()) {
 		return preview, sharePreviewExpired()
 	}
-	if _, err := s.sharePreviewClaim(ctx, actor, preview.ResultToken); err != nil {
+	claim, err := s.sharePreviewClaim(ctx, actor, preview.ResultToken)
+	if err != nil {
 		return preview, err
+	}
+	if shareAnalysisIdentityDigest(claim) != preview.IdentityDigest {
+		return preview, sharePreviewExpired()
 	}
 	if !actor.CanResource(authz.PermissionDownloadsCreate, models.AuthorizationResourceDownloader, preview.DownloaderID) {
 		return preview, appError(CodePermissionDenied, "无权使用这个下载器", nil)
+	}
+	if preview.AuthorizationScope != discoveryAuthorizationScope(actor) {
+		return preview, sharePreviewExpired()
 	}
 	digest, _, err := sharePreviewConfig(s.db.WithContext(ctx), preview.DownloaderID)
 	if err != nil || digest != preview.ConfigDigest {
@@ -256,7 +348,7 @@ func (s *SiteService) resolveShareSelection(ctx context.Context, actor Actor, in
 	s.vaultMu.Lock()
 	preview, ok := s.sharePreviews[input.PreviewToken]
 	s.vaultMu.Unlock()
-	if !ok || preview.ActorID != actor.User.ID || preview.ResultToken != strings.TrimSpace(input.ResultToken) || preview.DownloaderID != input.DownloaderID || preview.URL != source.URL || !preview.ExpiresAt.After(s.now()) || source.Kind != downloadpkg.SourcePan115Share {
+	if !ok || preview.ActorID != actor.User.ID || preview.ResultToken != strings.TrimSpace(input.ResultToken) || preview.DownloaderID != input.DownloaderID || preview.URL != source.URL || !preview.ExpiresAt.After(s.now()) || !isCloudShareSource(source.Kind) || preview.AuthorizationScope != discoveryAuthorizationScope(actor) {
 		return selection, nil, sharePreviewExpired()
 	}
 	if len(input.SelectedEntryTokens) == 0 || len(input.SelectedEntryTokens) > cloud.MaxSharePreviewEntries {
@@ -287,6 +379,9 @@ func (s *SiteService) resolveShareSelection(ctx context.Context, actor Actor, in
 	}
 	guard := func(tx *gorm.DB) error {
 		if !preview.ExpiresAt.After(s.now()) || !claim.ExpiresAt.After(s.now()) {
+			return sharePreviewExpired()
+		}
+		if shareAnalysisIdentityDigest(claim) != preview.IdentityDigest {
 			return sharePreviewExpired()
 		}
 		digest, _, err := sharePreviewConfig(tx, preview.DownloaderID)
@@ -331,7 +426,22 @@ func selectedSharePackages(selection cloud.ShareSelection) []cloud.ShareSelectio
 	return groups
 }
 func (s *SiteService) submitShareSelection(ctx context.Context, actor Actor, previewToken string, input SubmitDownloadInput, request RequestContext) (DownloadTaskSummary, error) {
+	if input.shareValidation == nil {
+		var err error
+		input.shareValidation, err = s.downloads.validateShareSubmission(ctx, actor.User.ID, input.DownloaderID, input.Source.Kind, input.Source.URL)
+		if err != nil {
+			return DownloadTaskSummary{}, err
+		}
+	}
+	if err := input.shareValidation.guard(s.db.WithContext(ctx), actor.User.ID, input.DownloaderID, input.Source.URL); err != nil {
+		return DownloadTaskSummary{}, err
+	}
 	packages := selectedSharePackages(*input.Source.ShareSelection)
+	// A follow claim covers precisely these episode files in one resumable
+	// package. Splitting it would attach every episode to only the first child.
+	if input.FollowSubscriptionID != "" && len(packages) > 0 {
+		packages = []cloud.ShareSelection{*input.Source.ShareSelection}
+	}
 	if len(packages) == 0 {
 		return DownloadTaskSummary{}, appError(CodeInvalidRequest, "请至少选择一个视频文件；字幕等附属文件可一并勾选", nil)
 	}
@@ -339,15 +449,21 @@ func (s *SiteService) submitShareSelection(ctx context.Context, actor Actor, pre
 	planRaw, _ := json.Marshal([]any{actor.User.ID, input.DownloaderID, input.MediaLibraryID, input.ProfileID, digest})
 	planHash := sha256.Sum256(planRaw)
 	planDigest := hex.EncodeToString(planHash[:])
-	s.vaultMu.Lock()
-	preview, ok := s.sharePreviews[previewToken]
-	if !ok || (preview.SubmissionDigest != "" && preview.SubmissionDigest != planDigest) {
+	if strings.HasPrefix(previewToken, "selection-") {
+		if err := s.reserveContentSubmission(actor, previewToken, planDigest); err != nil {
+			return DownloadTaskSummary{}, err
+		}
+	} else {
+		s.vaultMu.Lock()
+		preview, ok := s.sharePreviews[previewToken]
+		if !ok || (preview.SubmissionDigest != "" && preview.SubmissionDigest != planDigest) {
+			s.vaultMu.Unlock()
+			return DownloadTaskSummary{}, appError(CodeInvalidRequest, "本次预览已提交其他选择，请保持原选择重试，或重新预览", nil)
+		}
+		preview.SubmissionDigest = planDigest
+		s.sharePreviews[previewToken] = preview
 		s.vaultMu.Unlock()
-		return DownloadTaskSummary{}, appError(CodeInvalidRequest, "本次预览已提交其他选择，请保持原选择重试，或重新预览", nil)
 	}
-	preview.SubmissionDigest = planDigest
-	s.sharePreviews[previewToken] = preview
-	s.vaultMu.Unlock()
 	results := []DownloadTaskSummary{}
 	var lastErr error
 	pending := 0
@@ -376,7 +492,9 @@ func (s *SiteService) submitShareSelection(ctx context.Context, actor Actor, pre
 		child := input
 		child.Source.ShareSelection = &group
 		child.DisplayName = path.Base(group.Files[0].RelativePath)
-		child.RecognitionOverride = nil
+		if input.FollowSubscriptionID == "" && !input.PreserveExistingVersions {
+			child.RecognitionOverride = nil
+		}
 		created, err := s.downloads.submit(ctx, actor.User.ID, child, request, models.DownloadSourceOriginShare, key, "")
 		if err != nil {
 			lastErr = err

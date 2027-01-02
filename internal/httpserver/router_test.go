@@ -25,6 +25,7 @@ import (
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/mediarecognition"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/services"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/updater"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/pan115"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
@@ -41,6 +42,7 @@ type testClient struct {
 	queueEvents *services.QueueEventHub
 	db          *gorm.DB
 	connections *services.ConnectionService
+	credentials *credential.Store
 	signedProxy *services.SignedProxyService
 	embyGateway *services.EmbyGatewayService
 	changes     *services.MediaChangeService
@@ -49,11 +51,60 @@ type testClient struct {
 	libraries   *services.MediaLibraryService
 	history     *services.PlayerHistoryService
 	artworkRoot string
+	logManager  *logging.Manager
 }
 type testEnvelope struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
+}
+
+func TestUserOrderKeepsOwnerFirstAndAppendsNewUsers(t *testing.T) {
+	client := newTestClient(t)
+	ownerID := uint(client.setup(t)["user"].(map[string]any)["id"].(float64))
+	add := func(name, status string) models.User {
+		t.Helper()
+		user := models.User{Username: name, UsernameNormalized: name, DisplayName: name, Status: status, PasswordHash: "unused"}
+		if err := client.db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		return user
+	}
+	checkOrder := func(want ...uint) {
+		t.Helper()
+		status, response := client.request(t, http.MethodGet, "/api/v1/users", nil, false)
+		var data struct{ List []services.UserSummary }
+		if status != http.StatusOK || json.Unmarshal(response.Data, &data) != nil {
+			t.Fatalf("list users: %d %s", status, response.Message)
+		}
+		var got []uint
+		for _, user := range data.List {
+			got = append(got, user.ID)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("user order=%v, want %v", got, want)
+		}
+	}
+	first := add("first", models.UserStatusActive)
+	second := add("second", models.UserStatusDisabled)
+	checkOrder(ownerID, first.ID, second.ID)
+	path := "/api/v1/users/order"
+	order := []uint{ownerID, second.ID, first.ID}
+	status, response := client.request(t, http.MethodPut, path, map[string]any{"ids": order}, true)
+	var data struct{ IDs []uint }
+	if status != http.StatusOK || json.Unmarshal(response.Data, &data) != nil || !reflect.DeepEqual(data.IDs, order) {
+		t.Fatalf("save order: %d %s %s", status, response.Message, response.Data)
+	}
+	status, _ = client.request(t, http.MethodPut, path, map[string]any{"ids": []uint{first.ID, ownerID, second.ID}}, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("moving owner returned %d", status)
+	}
+	third := add("third", models.UserStatusActive)
+	checkOrder(ownerID, second.ID, first.ID, third.ID)
+	var current models.User
+	if err := client.db.First(&current, second.ID).Error; err != nil || !current.UpdatedAt.Equal(second.UpdatedAt) || current.AuthzVersion != second.AuthzVersion {
+		t.Fatalf("reorder changed account metadata: %v", err)
+	}
 }
 
 func TestUserResourceAccessRoutesEnforceRevisionAndCSRF(t *testing.T) {
@@ -304,9 +355,24 @@ func (routerCloudDriver) Rename(context.Context, string, string) error { return 
 func (routerCloudDriver) Recycle(context.Context, string) error        { return nil }
 
 func newTestClient(t *testing.T, cloudDrivers ...cloudpkg.Driver) *testClient {
+	return newTestClientWithSiteAdapters(t, []sitepkg.Adapter{routerSiteAdapter{}}, cloudDrivers...)
+}
+
+func newTestClientWithSiteAdapters(t *testing.T, siteAdapters []sitepkg.Adapter, cloudDrivers ...cloudpkg.Driver) *testClient {
 	t.Helper()
 	testRoot := t.TempDir()
 	cfg := config.Config{Host: "127.0.0.1", Port: 3000, DatabasePath: filepath.Join(testRoot, "server.db"), LogDirectory: filepath.Join(testRoot, "logs"), CredentialKeyFile: filepath.Join(testRoot, "credentials.key"), Environment: "test", PublicOrigin: "http://localhost:3000", SessionIdleTTL: 2 * time.Hour, SessionMaxTTL: 7 * 24 * time.Hour}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compatibility, err := updater.CheckStartupCompatibility(cfg.DatabasePath, testRoot, executable, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := compatibility.ReserveFreshDatabase(); err != nil {
+		t.Fatal(err)
+	}
 	db, err := database.Open(cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
@@ -317,6 +383,9 @@ func newTestClient(t *testing.T, cloudDrivers ...cloudpkg.Driver) *testClient {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := database.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := compatibility.CompleteInitialization(); err != nil {
 		t.Fatal(err)
 	}
 	log := NewLogger("test")
@@ -337,6 +406,7 @@ func newTestClient(t *testing.T, cloudDrivers ...cloudpkg.Driver) *testClient {
 	artworkRoot := filepath.Join(testRoot, "library-artwork")
 	api.SetLibraryArtworkService(services.NewLibraryArtworkService(db, nil, nil, nil, log, services.WithLibraryArtworkRoot(artworkRoot)))
 	libraries := services.NewMediaLibraryService(db, audit, log)
+	libraries.SetCatalogCompatibility(compatibility)
 	profiles.SetReferences(libraries)
 	profiles.SetRevisionNotifier(libraries)
 	storages.SetReferenceChecker(libraries)
@@ -367,12 +437,22 @@ func newTestClient(t *testing.T, cloudDrivers ...cloudpkg.Driver) *testClient {
 		if _, err := pan115.ParseCookie(config.Cookie); err != nil {
 			return nil, cloudpkg.Error(cloudpkg.CodeCookieInvalid, false, err)
 		}
-		if len(cloudDrivers) > 0 {
-			return cloudDrivers[0], nil
+		for _, driver := range cloudDrivers {
+			if driver.Provider() == cloudpkg.ProviderPan115 {
+				return driver, nil
+			}
 		}
 		return routerCloudDriver{}, nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	for _, driver := range cloudDrivers {
+		if driver.Provider() == cloudpkg.ProviderPan115 {
+			continue
+		}
+		if err := cloudRegistry.Register(driver.Provider(), func(cloudpkg.Config) (cloudpkg.Driver, error) { return driver, nil }); err != nil {
+			t.Fatal(err)
+		}
 	}
 	connections := services.NewConnectionService(db, audit, credentialStore, cloudRegistry, log)
 	api.SetCredentialRevealService(services.NewCredentialRevealService(db, audit, credentialStore))
@@ -423,16 +503,19 @@ func newTestClient(t *testing.T, cloudDrivers ...cloudpkg.Driver) *testClient {
 	api.SetPlayerMediaStateService(playerMediaState)
 	api.SetPlayerOverviewService(services.NewPlayerOverviewService(playerHistory, playerMediaState, libraries))
 	follows := services.NewFollowService(db, audit, queue, coverage, authorization)
+	runtimeLogs.SetExecutionServices(queue, follows)
 	api.SetFollowService(follows)
+	api.SetSubscriptionCalendarService(services.NewSubscriptionCalendarService(db, queue, metadataSettings, coverage))
 	libraries.SetMetadataSettingsService(metadataSettings)
 	storages.AddReferenceChecker(downloadSettings)
 	downloads := services.NewDownloadService(db, audit, credentialStore, downloaders, downloadSettings, queue, log)
 	follows.SetDownloadService(downloads)
 	downloads.SetMetadataSettings(metadataSettings)
 	downloads.SetSeedingSettings(seedingSettings)
-	sites := services.NewSiteServiceWithAdapters(db, audit, credentialStore, downloads, []sitepkg.Adapter{routerSiteAdapter{}}, log)
+	sites := services.NewSiteServiceWithAdapters(db, audit, credentialStore, downloads, siteAdapters, log)
 	sites.SetMetadataSettings(metadataSettings)
 	api.SetSiteService(sites)
+	api.SetMediaVersionUpgradeService(services.NewMediaVersionUpgradeService(db, libraries, sites, queue))
 	api.SetAcquisitionService(services.NewAcquisitionService(db))
 	transfers := services.NewTransferService(db, audit, queue, log)
 	seeding := services.NewSeedingService(db, audit, queue, downloaders, log)
@@ -447,7 +530,7 @@ func newTestClient(t *testing.T, cloudDrivers ...cloudpkg.Driver) *testClient {
 	api.SetSeedingSettingsService(seedingSettings)
 	api.SetSeedingService(seeding)
 	api.SetPluginRepositoryService(services.NewPluginRepositoryService(db, audit, nil, log))
-	return &testClient{router: New(cfg, api, auth, log), queue: queue, queueEvents: events, db: db, connections: connections, signedProxy: signedProxy, embyGateway: embyGateway, changes: changes, sites: sites, libraries: libraries, history: playerHistory, artworkRoot: artworkRoot}
+	return &testClient{router: New(cfg, api, auth, log), queue: queue, queueEvents: events, db: db, connections: connections, credentials: credentialStore, signedProxy: signedProxy, embyGateway: embyGateway, changes: changes, sites: sites, libraries: libraries, history: playerHistory, artworkRoot: artworkRoot, logManager: logManager}
 }
 
 func TestTransferNodeRoutesAreNoStoreAndKeepEnrollmentSecretsOutOfLists(t *testing.T) {
@@ -544,6 +627,46 @@ func TestPlayerAcquisitionListRequiresDeviceAuthScopesOwnerAndValidatesInput(t *
 	}
 	if items[346].ID != "owner-acquisition" || items[65733].DownloadTaskID != directDownload.ID || items[65733].Status != models.DownloadTaskStatusDownloading {
 		t.Fatalf("acquisition items=%+v", items)
+	}
+
+	// HTTP navigation uses an authorized current work independently of queued intake state.
+	storage := models.Storage{Name: "Acquisition HTTP", NameNormalized: "acquisition-http", Type: models.StorageTypeLocal, RootPath: t.TempDir(), RootPathNormalized: "private-http-root", Enabled: true, Capabilities: `{}`}
+	if err := client.db.Create(&storage).Error; err != nil {
+		t.Fatal(err)
+	}
+	var profile models.MediaClassificationProfile
+	if err := client.db.Where("code=?", "default-v1").First(&profile).Error; err != nil {
+		t.Fatal(err)
+	}
+	library := models.MediaLibrary{Name: "Acquisition HTTP", NameNormalized: "acquisition-http", StorageID: storage.ID, ProfileID: profile.ID, ProfileRevision: profile.Revision, RelativeRoot: "/", Enabled: true, VideoExtensionsJSON: `[]`, STRMAssetExtraExtensionsJSON: `[]`, IgnorePatternsJSON: `[]`, CreatedAt: now, UpdatedAt: now}
+	if err := client.db.Create(&library).Error; err != nil {
+		t.Fatal(err)
+	}
+	tmdbID := int64(346)
+	entry := models.MediaLibraryEntry{LibraryID: library.ID, RelativePath: "private-name.mkv", ProviderID: "private-provider-id", Size: 100, MediaType: "movie", Title: "Seven Samurai", WorkKey: "movie:tmdb:346", TMDBID: &tmdbID, MatchStatus: "matched", CreatedAt: now, UpdatedAt: now}
+	if err := client.db.Create(&entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := client.db.Model(&models.MediaAcquisition{}).Where("id=?", "owner-acquisition").Update("target_library_id", library.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/player/discovery/media/movie/346/acquisition", "/api/v1/player/discovery/acquisitions?page=1&page_size=10"} {
+		status, envelope, headers = client.playerRequest(t, http.MethodGet, path, login.AccessToken, nil)
+		if status != http.StatusOK || headers.Get("Cache-Control") != "no-store" || !bytes.Contains(envelope.Data, []byte(`"catalog_target"`)) || bytes.Contains(envelope.Data, []byte("private-name")) || bytes.Contains(envelope.Data, []byte("private-provider-id")) || bytes.Contains(envelope.Data, []byte("acquisition_publication_scope")) {
+			t.Fatalf("unsafe catalog target HTTP=%d data=%s", status, envelope.Data)
+		}
+	}
+	status, envelope, _ = client.playerRequest(t, http.MethodGet, "/api/v1/player/discovery/media/movie/346/acquisition", login.AccessToken, nil)
+	var current services.AcquisitionStatus
+	if err := json.Unmarshal(envelope.Data, &current); err != nil || current.Status != "queued" || current.CatalogTarget == nil || current.CatalogTarget.LibraryID != library.ID || current.CatalogTarget.WorkToken != "bW92aWU6dG1kYjozNDY" {
+		t.Fatalf("target changed latest task: %+v %v", current, err)
+	}
+	if err := client.db.Model(&library).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	status, envelope, _ = client.playerRequest(t, http.MethodGet, "/api/v1/player/discovery/media/movie/346/acquisition", login.AccessToken, nil)
+	if status != http.StatusOK || bytes.Contains(envelope.Data, []byte(`"catalog_target"`)) {
+		t.Fatalf("disabled library target: HTTP=%d data=%s", status, envelope.Data)
 	}
 	for _, path := range []string{
 		"/api/v1/player/discovery/acquisitions?page=zero&page_size=10",
@@ -1796,6 +1919,52 @@ func TestDownloaderAndDownloadAPIRedactSensitiveSources(t *testing.T) {
 	status, envelope = client.request(t, http.MethodPut, "/api/v1/downloads/missing/import-target", map[string]any{"media_library_id": 1}, true)
 	if status != http.StatusNotFound || !bytes.Contains(envelope.Data, []byte(services.CodeNotFound)) {
 		t.Fatalf("retarget route status=%d body=%s", status, envelope.Data)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte("Ordinary123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := models.User{Username: "receiver-user", UsernameNormalized: "receiver-user", PasswordHash: string(hash), Status: models.UserStatusActive, AuthzVersion: 1}
+	if err := client.db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	var role models.Role
+	if err := client.db.Where("code = ?", authz.RoleUser).First(&role).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := client.db.Create(&models.UserRole{UserID: user.ID, RoleID: role.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ordinary := &testClient{router: client.router}
+	ordinary.login(t, user.Username, "Ordinary123")
+	status, _ = ordinary.request(t, http.MethodGet, "/api/v1/downloaders", nil, false)
+	if status != http.StatusForbidden {
+		t.Fatalf("ordinary management list status=%d", status)
+	}
+	status, envelope = ordinary.request(t, http.MethodGet, "/api/v1/downloaders/options", nil, false)
+	var options struct {
+		List []map[string]json.RawMessage `json:"list"`
+	}
+	if err := json.Unmarshal(envelope.Data, &options); err != nil {
+		t.Fatal(err)
+	}
+	if status != http.StatusOK || len(options.List) != 1 || len(options.List[0]) != 5 || options.List[0]["base_url"] != nil || ordinary.lastHeader.Get("Cache-Control") != "no-store" {
+		t.Fatalf("ordinary safe options status=%d body=%s", status, envelope.Data)
+	}
+	policy := models.UserResourceAccessPolicy{UserID: user.ID, Scope: models.ResourceAccessScopeDownloaderUse, Mode: models.ResourceAccessModeAllowlist, ResourceIDsJSON: `[]`}
+	if err := client.db.Create(&policy).Error; err != nil {
+		t.Fatal(err)
+	}
+	status, envelope = ordinary.request(t, http.MethodGet, "/api/v1/downloaders/options", nil, false)
+	if status != http.StatusOK || !bytes.Contains(envelope.Data, []byte(`"list":[]`)) {
+		t.Fatalf("revoked options status=%d body=%s", status, envelope.Data)
+	}
+	if err := client.db.Where("user_id = ?", user.ID).Delete(&models.UserRole{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	status, _ = ordinary.request(t, http.MethodGet, "/api/v1/downloaders/options", nil, false)
+	if status != http.StatusForbidden {
+		t.Fatalf("missing create permission status=%d", status)
 	}
 }
 

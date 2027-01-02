@@ -15,6 +15,7 @@ import (
 )
 
 type API struct {
+	versionUpgrades       *services.MediaVersionUpgradeService
 	config                config.Config
 	auth                  *services.AuthService
 	admin                 *services.AdminService
@@ -55,6 +56,7 @@ type API struct {
 	acquisition           *services.AcquisitionService
 	schedules             *services.UnifiedScheduleService
 	follows               *services.FollowService
+	calendar              *services.SubscriptionCalendarService
 	sites                 *services.SiteService
 	cookieCloud           *services.CookieCloudService
 	credentialReveal      *services.CredentialRevealService
@@ -87,6 +89,9 @@ func (a *API) SetDownloadSettingsService(service *services.DownloadSettingsServi
 }
 func (a *API) SetMetadataSettingsService(service *services.MetadataSettingsService) {
 	a.metadataSettings = service
+	if a.admin != nil {
+		a.admin.SetMetadataSettingsService(service)
+	}
 }
 func (a *API) SetAIRecognitionSettingsService(service *services.AIRecognitionSettingsService) {
 	a.aiRecognitionSettings = service
@@ -126,7 +131,10 @@ func (a *API) SetAcquisitionService(service *services.AcquisitionService) { a.ac
 func (a *API) SetUnifiedScheduleService(service *services.UnifiedScheduleService) {
 	a.schedules = service
 }
-func (a *API) SetFollowService(service *services.FollowService)           { a.follows = service }
+func (a *API) SetFollowService(service *services.FollowService) { a.follows = service }
+func (a *API) SetSubscriptionCalendarService(service *services.SubscriptionCalendarService) {
+	a.calendar = service
+}
 func (a *API) SetSiteService(service *services.SiteService)               { a.sites = service }
 func (a *API) SetCookieCloudService(service *services.CookieCloudService) { a.cookieCloud = service }
 func (a *API) SetCredentialRevealService(service *services.CredentialRevealService) {
@@ -218,7 +226,8 @@ func (a *API) CSRF(c *gin.Context) {
 }
 
 func (a *API) Dashboard(c *gin.Context) {
-	data, err := a.admin.Dashboard()
+	c.Header("Cache-Control", "no-store")
+	data, err := a.admin.DashboardForActor(c.Request.Context(), mustActor(c))
 	if err != nil {
 		writeError(c, a.log, err)
 		return
@@ -244,6 +253,21 @@ func (a *API) Users(c *gin.Context) {
 		return
 	}
 	success(c, http.StatusOK, gin.H{"list": data, "total": len(data)})
+}
+
+func (a *API) ReorderUsers(c *gin.Context) {
+	var input struct {
+		IDs []uint `json:"ids"`
+	}
+	if err := strictJSON(c, &input); err != nil {
+		writeError(c, a.log, invalid("用户顺序无效", err))
+		return
+	}
+	if err := a.admin.ReorderUsers(mustActor(c), input.IDs, middleware.RequestContextFrom(c)); err != nil {
+		writeError(c, a.log, err)
+		return
+	}
+	success(c, http.StatusOK, gin.H{"ids": input.IDs})
 }
 
 func (a *API) CreateUser(c *gin.Context) {
@@ -549,7 +573,7 @@ func (a *API) CreateStorage(c *gin.Context) {
 	rootDisplayPath := input.RootPath
 	if input.ProviderPickerToken != "" {
 		if input.ConnectionID == nil {
-			writeError(c, a.log, invalid("请选择 115 账号", nil))
+			writeError(c, a.log, invalid("请选择网盘账号", nil))
 			return
 		}
 		selection, err := a.providerDirectory.ResolveSelection(c.Request.Context(), actor, *input.ConnectionID, input.ProviderPickerToken)
@@ -601,7 +625,7 @@ func (a *API) UpdateStorage(c *gin.Context) {
 	var rootDisplayPath *string
 	if input.ProviderPickerToken != nil {
 		if input.ConnectionID == nil {
-			writeError(c, a.log, invalid("请选择 115 账号", nil))
+			writeError(c, a.log, invalid("请选择网盘账号", nil))
 			return
 		}
 		selection, err := a.providerDirectory.ResolveSelection(c.Request.Context(), actor, *input.ConnectionID, *input.ProviderPickerToken)
@@ -790,4 +814,8 @@ func pathID(c *gin.Context) (uint, bool) {
 }
 func invalid(message string, err error) error {
 	return &services.AppError{Code: services.CodeInvalidRequest, Message: message, Cause: err}
+}
+
+func (a *API) SetMediaVersionUpgradeService(service *services.MediaVersionUpgradeService) {
+	a.versionUpgrades = service
 }

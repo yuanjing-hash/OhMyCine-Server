@@ -58,8 +58,21 @@ func (a *Agent) downloaderAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = grant
+	// Keep status/cancel/pause control available while data lanes are full.
+	if input.Action != nodeprotocol.DownloaderActionGet && input.Action != nodeprotocol.DownloaderActionCancel && input.Action != nodeprotocol.DownloaderActionPause {
+		release, err := a.acquireOperation(r.Context())
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "node_operation_busy", "节点执行队列暂时不可用")
+			return
+		}
+		defer release()
+		if !grant.ExpiresAt.After(a.now()) {
+			writeError(w, http.StatusForbidden, nodeprotocol.ErrorCredentialExpired, "临时授权已经过期")
+			return
+		}
+	}
 
-	mutating := input.Action == nodeprotocol.DownloaderActionSubmit || input.Action == nodeprotocol.DownloaderActionPause || input.Action == nodeprotocol.DownloaderActionResume || input.Action == nodeprotocol.DownloaderActionCancel || input.Action == nodeprotocol.DownloaderActionDeleteTag || input.Action == nodeprotocol.DownloaderActionEnsureCategory || input.Action == nodeprotocol.DownloaderActionUpdateCategory || input.Action == nodeprotocol.DownloaderActionSetCategory
+	mutating := input.Action == nodeprotocol.DownloaderActionSelectionGroupCleanup || input.Action == nodeprotocol.DownloaderActionSelectionGroup || input.Action == nodeprotocol.DownloaderActionSubmit || input.Action == nodeprotocol.DownloaderActionPause || input.Action == nodeprotocol.DownloaderActionResume || input.Action == nodeprotocol.DownloaderActionCancel || input.Action == nodeprotocol.DownloaderActionDeleteTag || input.Action == nodeprotocol.DownloaderActionEnsureCategory || input.Action == nodeprotocol.DownloaderActionUpdateCategory || input.Action == nodeprotocol.DownloaderActionSetCategory
 	digest := ""
 	if mutating {
 		digest, err = input.Digest()
@@ -85,7 +98,9 @@ func (a *Agent) downloaderAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	response, actionErr := a.executeDownloaderAction(r.Context(), serverID, input, credential)
+	executionCtx, cancelExecution := context.WithTimeout(r.Context(), grant.ExpiresAt.Sub(a.now()))
+	defer cancelExecution()
+	response, actionErr := a.executeDownloaderAction(executionCtx, serverID, input, credential)
 	if actionErr != nil {
 		code, _ := downloadpkg.ErrorInfo(actionErr)
 		if mutating {
@@ -130,10 +145,18 @@ func (a *Agent) downloaderCredential(ctx context.Context, serverID string, input
 }
 
 func (a *Agent) executeDownloaderAction(ctx context.Context, serverID string, input nodeprotocol.DownloaderActionRequest, credential nodeprotocol.DownloaderCredential) (nodeprotocol.DownloaderActionResponse, error) {
-	client, err := qbittorrent.New(downloadpkg.Config{BaseURL: credential.BaseURL, Username: credential.Username, Password: credential.Password})
+	base, err := qbittorrent.New(downloadpkg.Config{BaseURL: credential.BaseURL, Username: credential.Username, Password: credential.Password})
 	if err != nil {
 		return nodeprotocol.DownloaderActionResponse{}, err
 	}
+	bound, err := a.bindManagedSelection(ctx, serverID, input, base)
+	if err != nil {
+		return nodeprotocol.DownloaderActionResponse{}, err
+	}
+	client := bound.(interface {
+		downloadpkg.Client
+		downloadpkg.MetadataClient
+	})
 	response := nodeprotocol.DownloaderActionResponse{RequestID: input.RequestID}
 	switch input.Action {
 	case nodeprotocol.DownloaderActionTest:
@@ -142,14 +165,56 @@ func (a *Agent) executeDownloaderAction(ctx context.Context, serverID string, in
 			response.Health = &nodeprotocol.DownloaderHealth{Version: health.Version}
 		}
 		return response, err
-	case nodeprotocol.DownloaderActionSubmit:
+	case nodeprotocol.DownloaderActionSubmit, nodeprotocol.DownloaderActionSelectionGroup, nodeprotocol.DownloaderActionSelectionGroupCleanup:
+		if input.Submit.SourceEnvelope != nil {
+			opened, err := nodeprotocol.OpenDownloaderSource(input.Submit.SourceEnvelope, credential.SourceKey, nodeprotocol.DownloaderSourceBinding{ServerID: serverID, TaskID: input.TaskID, OperationKey: input.OperationKey, DownloaderID: input.DownloaderID, SavePath: input.Submit.SavePath, Tag: input.Submit.Tag, ConfigurationScope: credential.SourceScope})
+			if err != nil || opened.Kind != input.Submit.Source.Kind || opened.ContentSelection == nil {
+				return response, downloadpkg.Error(nodeprotocol.ErrorPlanConflict, false, err)
+			}
+			copySubmit := *input.Submit
+			copySubmit.Source = opened
+			input.Submit = &copySubmit
+		} else if input.Submit.Source.ContentSelection != nil {
+			return response, downloadpkg.Error("node_selection_source_envelope_required", false, nil)
+		}
 		localRoot, err := mapDownloaderPath(credential.DownloaderSaveRoot, credential.NodeMountRoot, input.Submit.SavePath)
 		if err != nil {
 			return response, downloadpkg.Error(nodeprotocol.ErrorPathMappingInvalid, false, err)
 		}
-		task, err := client.Submit(ctx, downloadpkg.SubmitRequest{Source: downloadpkg.Source{Kind: input.Submit.Source.Kind, URL: input.Submit.Source.URL, Torrent: input.Submit.Source.Torrent, Filename: input.Submit.Source.Filename}, SavePath: input.Submit.SavePath, Tag: input.Submit.Tag, MetadataOnly: input.Submit.MetadataOnly})
+		source := downloadpkg.Source{Kind: input.Submit.Source.Kind, URL: input.Submit.Source.URL, Torrent: input.Submit.Source.Torrent, Filename: input.Submit.Source.Filename, ContentSelection: input.Submit.Source.ContentSelection}
+		if input.Action == nodeprotocol.DownloaderActionSelectionGroupCleanup {
+			task, err := a.executeSelectionGroupCleanup(ctx, serverID, input, credential, base, source, localRoot)
+			if err == nil {
+				response.Task = protocolDownloaderTask(task)
+			}
+			return response, err
+		}
+		if input.Action == nodeprotocol.DownloaderActionSelectionGroup {
+			task, err := a.executeSelectionGroup(ctx, serverID, input, credential, base, source, localRoot)
+			if err == nil {
+				response.Task = protocolDownloaderTask(task)
+			}
+			return response, err
+		}
+		var selection *downloadpkg.SelectionContext
+		if source.ContentSelection != nil {
+			manifest, err := downloadpkg.ValidateContentSource(source)
+			if err != nil {
+				return response, err
+			}
+			if input.Submit.Tag != "omc-"+input.TaskID {
+				return response, downloadpkg.Error(nodeprotocol.ErrorPlanConflict, false, nil)
+			}
+			selection = &downloadpkg.SelectionContext{Tag: input.Submit.Tag, Selection: *source.ContentSelection, RootName: manifest.Name, MultiFile: manifest.MultiFile}
+		}
+		task, err := client.Submit(ctx, downloadpkg.SubmitRequest{Source: source, SavePath: input.Submit.SavePath, Tag: input.Submit.Tag, MetadataOnly: input.Submit.MetadataOnly})
 		if err != nil {
 			return response, err
+		}
+		if selection != nil {
+			if err := a.store.saveDownloadSelection(ctx, serverID, input.DownloaderID, input.TaskID, task.ID, *selection); err != nil {
+				return response, downloadpkg.Error(nodeprotocol.ErrorPlanConflict, false, err)
+			}
 		}
 		if err := a.store.SaveManagedDownload(ctx, ManagedDownload{ServerID: serverID, DownloaderID: input.DownloaderID, TaskID: input.TaskID, ProviderTaskID: task.ID, Tag: input.Submit.Tag, DownloaderSavePath: input.Submit.SavePath, NodeLocalRoot: localRoot}, a.now()); err != nil {
 			return response, downloadpkg.Error("node_persistence_failed", true, err)
@@ -168,9 +233,23 @@ func (a *Agent) executeDownloaderAction(ctx context.Context, serverID string, in
 	case nodeprotocol.DownloaderActionResume:
 		return response, client.Resume(ctx, input.ProviderTaskID)
 	case nodeprotocol.DownloaderActionCancel:
+		a.exportMu.Lock()
+		for key, owner := range a.exportOwners {
+			if owner == input.TaskID {
+				a.exportCancels[key]()
+			}
+		}
+		a.exportMu.Unlock()
 		return response, client.Cancel(ctx, input.ProviderTaskID, input.DeleteData)
 	case nodeprotocol.DownloaderActionDeleteTag:
-		return response, client.DeleteManagedTag(ctx, input.ManagedTag)
+		var grouped int
+		if err := a.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM managed_download_group_refs WHERE paired_server_id=? AND downloader_id=? AND task_id=?`, serverID, input.DownloaderID, input.TaskID).Scan(&grouped); err != nil || grouped != 0 {
+			return response, downloadpkg.Error(nodeprotocol.ErrorPlanConflict, false, err)
+		}
+		if _, _, err := a.store.downloadSelection(ctx, serverID, input.DownloaderID, input.TaskID); err == nil {
+			return response, downloadpkg.Error(nodeprotocol.ErrorPlanConflict, false, nil)
+		}
+		return response, base.DeleteManagedTag(ctx, input.ManagedTag)
 	case nodeprotocol.DownloaderActionManifest:
 		now := a.now()
 		if page, exportErr := a.store.FileExportManifest(ctx, serverID, input.OperationKey, 1, 1, now); exportErr == nil && page.Summary.TaskID == input.TaskID {
@@ -192,12 +271,12 @@ func (a *Agent) executeDownloaderAction(ctx context.Context, serverID string, in
 			return response, err
 		}
 		if task, getErr := client.Get(ctx, input.ProviderTaskID); getErr == nil && task.Completed {
-			if err := a.verifyManagedManifest(ctx, serverID, input.DownloaderID, input.ProviderTaskID, credential.NodeMountRoot, manifest); err != nil {
+			download, err := a.completionDownloadLocation(ctx, serverID, input, credential)
+			if err != nil {
 				return response, downloadpkg.Error(nodeprotocol.ErrorPathMappingInvalid, false, err)
 			}
-			download, err := a.store.ManagedDownload(ctx, serverID, input.DownloaderID, input.ProviderTaskID)
-			if err != nil || download.TaskID != input.TaskID {
-				return response, downloadpkg.Error(nodeprotocol.ErrorPlanConflict, false, err)
+			if err := verifyManagedManifest(credential.NodeMountRoot, download, manifest); err != nil {
+				return response, downloadpkg.Error(nodeprotocol.ErrorPathMappingInvalid, false, err)
 			}
 			a.startFileExport(serverID, input.OperationKey, credential.NodeMountRoot, download, manifest)
 			return response, downloadpkg.Error(nodeprotocol.ErrorExportPreparing, true, nil)
@@ -225,7 +304,11 @@ func (a *Agent) executeDownloaderAction(ctx context.Context, serverID string, in
 		}
 		return response, client.UpdateCategory(ctx, input.CategoryName, input.SavePath)
 	case nodeprotocol.DownloaderActionSetCategory:
-		if _, err := mapDownloaderPath(credential.DownloaderSaveRoot, credential.NodeMountRoot, input.SavePath); err != nil {
+		original, err := a.managedDownloadForTask(ctx, serverID, input.DownloaderID, input.TaskID, input.ProviderTaskID)
+		if err != nil {
+			return response, downloadpkg.Error(nodeprotocol.ErrorPathMappingInvalid, false, err)
+		}
+		if _, err := mappedCategoryDownload(original, input, credential); err != nil {
 			return response, downloadpkg.Error(nodeprotocol.ErrorPathMappingInvalid, false, err)
 		}
 		return response, client.SetCategory(ctx, input.ProviderTaskID, input.CategoryName, input.SavePath)
@@ -234,11 +317,93 @@ func (a *Agent) executeDownloaderAction(ctx context.Context, serverID string, in
 	}
 }
 
-func (a *Agent) verifyManagedManifest(ctx context.Context, serverID, downloaderID, providerTaskID, mountRoot string, manifest downloadpkg.Manifest) error {
-	download, err := a.store.ManagedDownload(ctx, serverID, downloaderID, providerTaskID)
+// Classification changes a location inside the immutable task workspace.
+// Keep that original root and require the successful old write receipt on every
+// newly built export. A read must never redispatch SetCategory or setLocation.
+func (a *Agent) completionDownloadLocation(ctx context.Context, server string, input nodeprotocol.DownloaderActionRequest, credential nodeprotocol.DownloaderCredential) (ManagedDownload, error) {
+	original, err := a.managedDownloadForTask(ctx, server, input.DownloaderID, input.TaskID, input.ProviderTaskID)
 	if err != nil {
-		return errors.New("node_managed_download_not_found")
+		return original, err
 	}
+	if input.CategoryName == "" && input.SavePath == "" {
+		return original, nil
+	}
+	mapped, err := mappedCategoryDownload(original, input, credential)
+	if err != nil {
+		return original, err
+	}
+	// Metadata-only submission may initially use a tag before qB returns its
+	// hash. Only provider aliases already persisted for this same task qualify.
+	rows, err := a.store.db.QueryContext(ctx, `SELECT provider_task_id FROM managed_downloads WHERE paired_server_id=? AND downloader_id=? AND task_id=? AND tag=? ORDER BY provider_task_id LIMIT 17`, server, input.DownloaderID, input.TaskID, original.Tag)
+	if err != nil {
+		return original, err
+	}
+	defer rows.Close()
+	aliases := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return original, err
+		}
+		aliases = append(aliases, id)
+	}
+	if err := rows.Err(); err != nil {
+		return original, err
+	}
+	if len(aliases) > 16 {
+		return original, ErrPlanConflict
+	}
+	// Release the query before receipt reads on Node's single SQLite connection.
+	if err := rows.Close(); err != nil {
+		return original, err
+	}
+	for _, provider := range aliases {
+		key := nodeprotocol.DownloaderOperationKey(nodeprotocol.DownloaderActionSetCategory, input.DownloaderID, input.TaskID, provider, input.CategoryName, input.SavePath)
+		prior := nodeprotocol.DownloaderActionRequest{RequestID: key, TaskID: input.TaskID, OperationKey: key, DownloaderID: input.DownloaderID, Action: nodeprotocol.DownloaderActionSetCategory, ProviderTaskID: provider, CategoryName: input.CategoryName, SavePath: input.SavePath, Selection: input.Selection}
+		digest, err := prior.Digest()
+		if err != nil {
+			return original, err
+		}
+		receipt, err := a.store.ProviderReceipt(ctx, server, key)
+		if errors.Is(err, ErrOperationNotFound) {
+			continue
+		}
+		if err != nil {
+			return original, err
+		}
+		// Ordinary metadata routing had no inline Selection field. The Node
+		// already reloaded and verified this task's stored binding above.
+		prior.Selection = nil
+		ordinaryDigest, digestErr := prior.Digest()
+		if digestErr != nil {
+			return original, digestErr
+		}
+		if receipt.Status == "completed" && receipt.Action == prior.Action && receipt.OperationKey == key && (receipt.RequestDigest == digest || receipt.RequestDigest == ordinaryDigest) {
+			return mapped, nil
+		}
+	}
+	return original, ErrPlanConflict
+}
+
+func mappedCategoryDownload(original ManagedDownload, input nodeprotocol.DownloaderActionRequest, credential nodeprotocol.DownloaderCredential) (ManagedDownload, error) {
+	category := strings.TrimSpace(input.CategoryName)
+	if category == "" || category != input.CategoryName || category == "." || category == ".." || len([]rune(category)) > 128 || strings.ContainsAny(category, "/\\:\x00\r\n") || original.TaskID != input.TaskID || original.DownloaderID != input.DownloaderID || original.Tag != "omc-"+input.TaskID || input.Selection != nil && input.Selection.Group != nil {
+		return original, ErrPlanConflict
+	}
+	taskRemote := strings.TrimRight(credential.DownloaderSaveRoot, "/\\") + "/" + input.TaskID
+	taskRoot, err := mapDownloaderPath(credential.DownloaderSaveRoot, credential.NodeMountRoot, taskRemote)
+	if err != nil || !sameCleanPath(taskRoot, original.NodeLocalRoot) {
+		return original, ErrPlanConflict
+	}
+	location, err := mapDownloaderPath(credential.DownloaderSaveRoot, credential.NodeMountRoot, input.SavePath)
+	if err != nil || !sameCleanPath(location, filepath.Join(taskRoot, category)) {
+		return original, ErrPlanConflict
+	}
+	original.NodeLocalRoot = location
+	return original, nil
+}
+
+func verifyManagedManifest(mountRoot string, download ManagedDownload, manifest downloadpkg.Manifest) error {
 	root, err := secureExportRoot(mountRoot, download.NodeLocalRoot)
 	if err != nil {
 		return err
@@ -332,7 +497,7 @@ func protocolDownloaderTask(task downloadpkg.Task) *nodeprotocol.DownloaderTask 
 func protocolDownloaderManifest(manifest downloadpkg.Manifest) *nodeprotocol.DownloaderManifest {
 	files := make([]nodeprotocol.DownloaderFile, 0, len(manifest.Files))
 	for _, file := range manifest.Files {
-		files = append(files, nodeprotocol.DownloaderFile{RelativePath: file.RelativePath, Size: file.Size})
+		files = append(files, nodeprotocol.DownloaderFile{RelativePath: file.RelativePath, Size: file.Size, NativeIndex: file.NativeIndex})
 	}
 	return &nodeprotocol.DownloaderManifest{Name: manifest.Name, Files: files, Complete: manifest.Complete}
 }

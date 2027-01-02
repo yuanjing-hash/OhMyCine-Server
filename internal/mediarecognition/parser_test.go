@@ -567,6 +567,12 @@ func TestParseKeepsHyphenatedTechnicalTokensOutOfReleaseGroup(t *testing.T) {
 		group string
 	}{
 		{input: "Seven.Samurai.1954.2160p.DTS-HD-GROUP", spec: "DTS-HD", group: "GROUP"},
+		{input: "Seven.Samurai.1954.2160p.DTS-HD.MA-GROUP", spec: "DTS-HDMA", group: "GROUP"},
+		{input: "Seven.Samurai.1954.2160p.DTS:X-GROUP", spec: "DTS-X", group: "GROUP"},
+		{input: "Seven.Samurai.1954.2160p.DTS-HD.HR-GROUP", spec: "DTS-HDHR", group: "GROUP"},
+		{input: "Seven.Samurai.1954.2160p.DTS-ES-GROUP", spec: "DTS-ES", group: "GROUP"},
+		{input: "Seven.Samurai.1954.2160p.DTS96-24-GROUP", spec: "DTS96-24", group: "GROUP"},
+		{input: "Seven.Samurai.1954.2160p.DTS.Express-GROUP", spec: "DTSEXPRESS", group: "GROUP"},
 		{input: "Seven.Samurai.1954.1080p.WEB-DL-GROUP-ABC", spec: "WEB-DL", group: "GROUP-ABC"},
 	}
 	for _, test := range tests {
@@ -574,7 +580,7 @@ func TestParseKeepsHyphenatedTechnicalTokensOutOfReleaseGroup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("input=%q err=%v", test.input, err)
 		}
-		if !containsFold(parsed.Specifications, test.spec) || parsed.ReleaseGroup != test.group {
+		if parsed.CanonicalTitle != "Seven Samurai" || !containsFold(parsed.Specifications, test.spec) || parsed.ReleaseGroup != test.group {
 			t.Fatalf("input=%q specs=%v group=%q", test.input, parsed.Specifications, parsed.ReleaseGroup)
 		}
 	}

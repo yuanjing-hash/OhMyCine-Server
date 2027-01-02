@@ -352,14 +352,18 @@ func (s *MediaLibraryStructureService) buildSelectionPlan(ctx context.Context, l
 		return StructurePlan{}, models.MediaLibraryStructureDiagnosis{}, nil, mediaLibraryNotFound(err)
 	}
 	if strings.TrimSpace(input.Revision) == "" || input.Revision != structureDiagnosticRevision(library) {
-		return StructurePlan{}, models.MediaLibraryStructureDiagnosis{}, nil, appError(CodeConflict, "目录诊断结果已变化，请重新检查", nil)
+		return StructurePlan{}, models.MediaLibraryStructureDiagnosis{}, nil, appError(CodeConflict, "页面中的诊断版本已过期，请核对最新结果后重新预览", nil)
 	}
 	var diagnosis models.MediaLibraryStructureDiagnosis
 	if err := s.db.WithContext(ctx).Where("library_id = ?", libraryID).First(&diagnosis).Error; err != nil {
 		return StructurePlan{}, diagnosis, nil, appError(CodeConflict, "目录诊断结果不存在，请重新诊断", err)
 	}
-	if diagnosis.Status != models.MediaLibraryStructureHealthy && diagnosis.Status != models.MediaLibraryStructureIssues {
-		return StructurePlan{}, diagnosis, nil, appError(CodeConflict, "目录诊断尚未完成或已经过期", nil)
+	switch diagnosis.Status {
+	case models.MediaLibraryStructureHealthy, models.MediaLibraryStructureIssues:
+	case models.MediaLibraryStructureQueued, models.MediaLibraryStructureRunning:
+		return StructurePlan{}, diagnosis, nil, appError(CodeConflict, "目录诊断正在排队或执行，请等待本次诊断完成后再预览", nil)
+	default:
+		return StructurePlan{}, diagnosis, nil, appError(CodeConflict, "当前没有可用的诊断结果，请重新诊断", nil)
 	}
 	selectionByIssue := make(map[string]MediaLibraryStructureSelection, len(input.Selections))
 	for _, selection := range input.Selections {

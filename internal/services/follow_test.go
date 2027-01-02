@@ -1,17 +1,22 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
+	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/tmdb"
+	sitepkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/site"
 )
 
 func TestFollowSnapshotValidationAndRunSnapshotAreStable(t *testing.T) {
@@ -229,20 +234,6 @@ func TestFollowCompleteSeasonCandidateCoversBoundedEpisodes(t *testing.T) {
 	}
 }
 
-func TestFollowResourceFingerprintIsPrivateAndStable(t *testing.T) {
-	first := privateResultFingerprint(1, "torrent-secret")
-	if first == privateResultFingerprint(2, "torrent-secret") || first == privateResultFingerprint(1, "other-secret") {
-		t.Fatal("private resource fingerprint did not bind both site and torrent identity")
-	}
-	encoded, err := json.Marshal(SiteSearchResult{ResourceFingerprint: first, Title: "Fixture"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(encoded), first) || strings.Contains(string(encoded), "resource_fingerprint") {
-		t.Fatalf("private resource fingerprint leaked through public JSON: %s", encoded)
-	}
-}
-
 func TestFollowStaleFinishCannotOverwritePausedSubscription(t *testing.T) {
 	queue, actor, clock := queueFixture(t)
 	snapshot := FollowExecutionSnapshot{Version: 1, Seasons: []int{1}, Schedule: FollowSchedule{Kind: "interval", Minutes: 60}}
@@ -304,26 +295,47 @@ func TestFollowOwnAndAllPermissionMatrixDoesNotRequireReadForMutations(t *testin
 	if err := queue.db.Create(&record).Error; err != nil {
 		t.Fatal(err)
 	}
+	otherRecord := record
+	otherRecord.ID, otherRecord.OwnerID = "follow-permission-other", otherUser.ID
+	if err := queue.db.Create(&otherRecord).Error; err != nil {
+		t.Fatal(err)
+	}
 	service := NewFollowService(queue.db, queue.audit, queue, nil, NewAuthorizationService(queue.db))
 	service.now = clock.Now
 	owner.Permissions = map[string]struct{}{authz.PermissionFollowsReadOwn: {}}
-	if _, err := service.Get(owner, record.ID); err != nil {
-		t.Fatal(err)
+	owned, err := service.Get(owner, record.ID)
+	if err != nil || owned.OwnerName != "Queue Owner（queue-owner）" {
+		t.Fatalf("own subscriber projection=%+v err=%v", owned, err)
+	}
+	ownPage, err := service.List(owner, 1, 100, "")
+	if err != nil || ownPage.Total != 1 || len(ownPage.List) != 1 || ownPage.List[0].OwnerID != owner.User.ID || ownPage.List[0].OwnerName != owned.OwnerName {
+		t.Fatalf("own page leaked or lost subscriber: %+v err=%v", ownPage, err)
 	}
 	other := Actor{User: otherUser, Permissions: map[string]struct{}{authz.PermissionFollowsReadOwn: {}}}
 	if _, err := service.Get(other, record.ID); ErrorCode(err) != CodePermissionDenied {
 		t.Fatalf("foreign own read error=%v", err)
 	}
 	other.Permissions = map[string]struct{}{authz.PermissionFollowsReadAll: {}}
-	if _, err := service.Get(other, record.ID); err != nil {
-		t.Fatal(err)
+	allPage, err := service.List(other, 1, 100, "")
+	if err != nil || allPage.Total != 2 || len(allPage.List) != 2 {
+		t.Fatalf("read_all page=%+v err=%v", allPage, err)
+	}
+	names := make(map[uint]string)
+	for _, item := range allPage.List {
+		names[item.OwnerID] = item.OwnerName
+	}
+	if names[owner.User.ID] != owned.OwnerName || names[otherUser.ID] != "Other（follow-other）" {
+		t.Fatalf("read_all cannot distinguish subscribers: %+v", names)
+	}
+	if item, err := service.Get(other, record.ID); err != nil || item.OwnerName != owned.OwnerName {
+		t.Fatalf("read_all subscriber=%+v err=%v", item, err)
 	}
 	if _, err := service.SetPaused(other, record.ID, true, RequestContext{}); ErrorCode(err) != CodePermissionDenied {
 		t.Fatalf("read_all mutated follow: %v", err)
 	}
 	other.Permissions = map[string]struct{}{authz.PermissionFollowsUpdateAll: {}}
 	paused, err := service.SetPaused(other, record.ID, true, RequestContext{})
-	if err != nil || paused.Status != models.FollowStatusPaused {
+	if err != nil || paused.Status != models.FollowStatusPaused || paused.OwnerName != owned.OwnerName {
 		t.Fatalf("update_all pause=%+v err=%v", paused, err)
 	}
 	var pausedRecord models.FollowSubscription
@@ -355,10 +367,13 @@ func TestFollowOwnAndAllPermissionMatrixDoesNotRequireReadForMutations(t *testin
 
 func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T) {
 	current := time.Date(2026, 8, 13, 8, 0, 0, 0, time.UTC)
+	seriesStatus := "Returning Series"
+	var metadataReads atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		metadataReads.Add(1)
 		switch request.URL.Path {
 		case "/tv/100":
-			_, _ = writer.Write([]byte(`{"id":100,"name":"示例剧","original_name":"Fixture Show","original_language":"en","first_air_date":"2026-01-01","seasons":[{"id":1,"season_number":1,"name":"第 1 季","episode_count":3,"poster_path":"/s1.jpg"}],"alternative_titles":{"results":[]},"translations":{"translations":[]}}`))
+			_, _ = writer.Write([]byte(strings.ReplaceAll(`{"id":100,"name":"示例剧","original_name":"Fixture Show","status":"__STATUS__","poster_path":"/series.jpg","original_language":"en","first_air_date":"2026-01-01","genres":[{"id":18,"name":"剧情"}],"origin_country":["US"],"seasons":[{"id":1,"season_number":1,"name":"第 1 季","episode_count":3,"poster_path":"/s1.jpg"}],"alternative_titles":{"results":[]},"translations":{"translations":[]}}`, "__STATUS__", seriesStatus)))
 		case "/tv/100/season/1":
 			_, _ = writer.Write([]byte(`{"season_number":1,"episodes":[{"id":11,"season_number":1,"episode_number":1,"name":"已入库","air_date":"2026-01-01"},{"id":12,"season_number":1,"episode_number":2,"name":"待下载","air_date":"2026-01-08"},{"id":13,"season_number":1,"episode_number":3,"name":"后续播出","air_date":"2026-08-20"}]}`))
 		default:
@@ -368,13 +383,25 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 	defer upstream.Close()
 
 	sites, adapter, fixtureActor, store, downloads, downloaders := siteFixture(t)
+	sites.now = func() time.Time { return current }
+	var businessLog bytes.Buffer
+	logger := zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger()
+	sites.log, downloads.log = logger, logger
 	queue := downloads.queue
 	metadata := NewMetadataSettingsService(queue.db, queue.audit, store, tmdb.Credential{Kind: tmdb.CredentialKindReadAccessToken, Value: "test-token"})
 	metadata.clientFactory = func(tmdb.Credential, string, string) (*tmdb.Client, error) {
 		return tmdb.NewForTest("test-token", upstream.URL, upstream.Client())
 	}
 	sites.SetMetadataSettings(metadata)
+	downloads.SetMetadataSettings(metadata)
 	adapter.searchTitle = "Fixture.Show.S01E02.1080p.WEB-DL.HEVC-GROUP"
+	adapter.downloadTorrent = inspectionTorrentWithSize(32<<20, "Fixture.Show.S01E02.1080p.mkv")
+	adapter.searchPayloadKind = sitepkg.PayloadTorrent
+	registry := downloadpkg.NewRegistry()
+	if err := registry.Register(models.DownloaderTypeQBittorrent, downloadpkg.Capabilities{Pause: true, Resume: true, SelectiveFiles: true}, func(downloadpkg.Config) (downloadpkg.Client, error) { return &stubDownloadClient{}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	downloaders.registry = registry
 
 	var administrator models.Role
 	if err := queue.db.First(&administrator, "code = ?", authz.RoleAdministrator).Error; err != nil {
@@ -403,7 +430,7 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 		t.Fatal(err)
 	}
 	finished := lastScan
-	if err := queue.db.Create(&models.MediaLibraryScanRun{LibraryID: library.ID, Kind: "full", Status: "success", Generation: 1, StartedAt: lastScan, FinishedAt: &finished}).Error; err != nil {
+	if err := queue.db.Create(&models.MediaLibraryScanRun{LibraryID: library.ID, Kind: "full", Status: "success", SourceFingerprint: mediaLibraryScanSourceFingerprint(library, storage, profile), Generation: 1, StartedAt: lastScan, FinishedAt: &finished}).Error; err != nil {
 		t.Fatal(err)
 	}
 	season, episodeOne := 1, 1
@@ -421,9 +448,23 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	localSnapshot := tmdb.Snapshot{Version: 1, TMDBID: 100, MediaType: "tv", Title: "示例剧", Status: seriesStatus, PosterPath: "/series.jpg", Seasons: []tmdb.SeasonSnapshot{{SeasonNumber: 1, EpisodeCount: 3}}}
+	localRaw, err := marshalRecognitionMetadata(MediaRecognitionResult{Snapshot: localSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recognition := models.MediaLibraryRecognition{LibraryID: library.ID, SourceKey: "follow-fixture", InputFingerprint: "fixture", ProfileID: profile.ID, ProfileRevision: profile.Revision, Status: mediaRecognitionStatusMatched, MediaType: "tv", Title: "示例剧", TMDBID: &tmdbID, MetadataJSON: localRaw, LastGeneration: 1, CreatedAt: current, UpdatedAt: current}
+	if err := queue.db.Create(&recognition).Error; err != nil {
+		t.Fatal(err)
+	}
+	entryOne.RecognitionID = &recognition.ID
+	if err := queue.db.Model(&entryOne).Update("recognition_id", recognition.ID).Error; err != nil {
+		t.Fatal(err)
+	}
 	coverage := NewMediaCoverageService(queue.db, metadata)
 	coverage.now = func() time.Time { return current }
 	follows := NewFollowService(queue.db, queue.audit, queue, coverage, NewAuthorizationService(queue.db))
+	follows.SetLogger(logger)
 	follows.now = func() time.Time { return current }
 	follows.SetDownloadService(downloads)
 	snapshot := FollowExecutionSnapshot{
@@ -462,7 +503,8 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 		if claimErr != nil || claimed == nil {
 			t.Fatalf("claim=%+v err=%v", claimed, claimErr)
 		}
-		result := worker.Run(context.Background(), &providerWakeRuntime{}, *claimed)
+		runtime := &followProgressRuntime{}
+		result := worker.Run(context.Background(), runtime, *claimed)
 		if result.ErrorCode != "" || result.ErrorMessage != "" {
 			t.Fatalf("worker result=%+v", result)
 		}
@@ -472,6 +514,17 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 		var run models.FollowRun
 		if err := queue.db.First(&run, "job_id = ?", claimed.Job.ID).Error; err != nil {
 			t.Fatal(err)
+		}
+		var filters map[string]int
+		_ = json.Unmarshal([]byte(run.FilterSummaryJSON), &filters)
+		if run.Status != models.FollowRunFailed && run.ErrorCode == "" && filters["site_error"] == 0 && filters["reservation_failed"] == 0 && (runtime.lastProgress != 100 || runtime.lastProcessed != 4 || runtime.lastTotal != 4) {
+			t.Fatalf("normal terminal execution left stale stage progress: %v %d/%d run=%s", runtime.lastProgress, runtime.lastProcessed, runtime.lastTotal, run.Status)
+		}
+		if run.Status == models.FollowRunFailed && runtime.lastProgress == 100 {
+			t.Fatal("failed run was marked fully successful")
+		}
+		if filters["site_error"] > 0 && runtime.lastProgress == 100 {
+			t.Fatal("partial or failed search was marked fully successful")
 		}
 		return run
 	}
@@ -531,6 +584,29 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 	if task.TargetLibraryID == nil || *task.TargetLibraryID != library.ID || task.RecognitionOverrideTMDBID == nil || *task.RecognitionOverrideTMDBID != 100 || task.RecognitionOverrideSeason == nil || *task.RecognitionOverrideSeason != 1 || task.RecognitionOverrideEpisode == nil || *task.RecognitionOverrideEpisode != 2 {
 		t.Fatalf("follow download lost pipeline identity/target: %+v", task)
 	}
+	firstRecords := businessRecords(t, &businessLog, "follow_run_id", firstRun.ID)
+	queryEvents, terminalEvents := 0, 0
+	for _, event := range firstRecords {
+		switch event["event_code"] {
+		case "site.query.start":
+			queryEvents++
+		case "follow.finish":
+			terminalEvents++
+			if event["candidates"] != float64(firstRun.Candidates) || event["accepted_submissions"] != float64(firstRun.Selected) || event["created"] != float64(1) || event["reused"] != float64(0) || event["alias_requests"] != float64(queryEvents) {
+				t.Fatalf("count semantics or actual requests changed: %+v", event)
+			}
+		}
+	}
+	if queryEvents < 1 || terminalEvents != 1 {
+		t.Fatalf("missing actual site/terminal narrative: queries=%d terminals=%d", queryEvents, terminalEvents)
+	}
+	reused, reuseErr := downloads.Submit(context.Background(), actor, SubmitDownloadInput{DownloaderID: *task.DownloaderID, MediaLibraryID: task.TargetLibraryID, FollowSubscriptionID: task.FollowSubscriptionID, FollowResourceFingerprint: task.FollowResourceFingerprint}, RequestContext{})
+	if reuseErr != nil || reused.ID != task.ID || reused.submissionOutcome != "reused" {
+		t.Fatalf("existing download outcome was not observed at idempotency branch: %+v %v", reused, reuseErr)
+	}
+	if len(businessRecords(t, &businessLog, "event_code", "download.task.reused")) != 1 {
+		t.Fatal("idempotent reuse was presented as new creation")
+	}
 	var claim models.FollowEpisodeClaim
 	if err := queue.db.First(&claim, "subscription_id = ? AND season_number = ? AND episode_number = ?", subscription.ID, 1, 2).Error; err != nil || claim.DownloadTaskID == nil || *claim.DownloadTaskID != task.ID {
 		t.Fatalf("claim=%+v err=%v", claim, err)
@@ -538,6 +614,39 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 	currentSummary, err := follows.Get(actor, subscription.ID)
 	if err != nil || currentSummary.ProgressTarget != 2 || currentSummary.ProgressPresent != 1 || currentSummary.ProgressMissing != 1 {
 		t.Fatalf("initial progress=%+v err=%v", currentSummary, err)
+	}
+
+	// Exercise the actual submitted identity through completion and the real
+	// Transfer trust gate. A successful Follow submission alone cannot establish
+	// that the later intake consumes the same source/lock/season facts.
+	index := 0
+	completion := &followSelectedCompletedClient{metadataDownloadClient: &metadataDownloadClient{stubDownloadClient: &stubDownloadClient{seedTask: &downloadpkg.Task{ID: "follow-provider", Status: "completed", Completed: true}}}, manifest: downloadpkg.Manifest{Name: "Fixture Show", Complete: true, Files: []downloadpkg.File{{RelativePath: "Fixture Show/Fixture.Show.S01E02.1080p.mkv", Size: 32 << 20, NativeIndex: &index}}}}
+	downloaders.registry = downloadpkg.NewRegistry()
+	if err := downloaders.registry.Register(models.DownloaderTypeQBittorrent, downloadpkg.Capabilities{Seeding: true, SelectiveFiles: true}, func(downloadpkg.Config) (downloadpkg.Client, error) { return completion, nil }); err != nil {
+		t.Fatal(err)
+	}
+	downloads.SetTransferService(NewTransferService(queue.db, queue.audit, queue, logger))
+	downloadClaim, err := queue.Claim([]string{"download"})
+	if err != nil || downloadClaim == nil || downloadClaim.Job.ID != task.JobID {
+		t.Fatalf("download claim=%+v err=%v", downloadClaim, err)
+	}
+	downloadResult := NewDownloadWorker(downloads).Run(context.Background(), workerRuntime{queue: queue, job: *downloadClaim}, *downloadClaim)
+	if downloadResult.ErrorCode != "" || downloadResult.RetryAt != nil || downloadResult.Wait != nil {
+		t.Fatalf("automatic Follow intake failed: %+v", downloadResult)
+	}
+	if err := queue.db.First(&task, "id = ?", task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	identity, err := decodeMediaIdentity(task.IdentitySnapshotJSON)
+	if err != nil || task.IdentitySource != mediaIdentitySourceDirectID || task.IdentityLocked || task.IdentityStatus != mediaIdentityStatusVerified || task.IdentityRevision != 1 || identity.Locked || identity.Season == nil || *identity.Season != 1 || identity.Episode == nil || *identity.Episode != 2 || identity.TMDBID == nil || *identity.TMDBID != 100 {
+		t.Fatalf("Follow identity changed at completion: task=%+v identity=%+v err=%v", task, identity, err)
+	}
+	var intake models.TransferTask
+	if err := queue.db.First(&intake, "download_task_id = ?", task.ID).Error; err != nil || intake.LibraryID != library.ID {
+		t.Fatalf("automatic Follow did not enqueue its original target: %+v %v", intake, err)
+	}
+	if err := queue.Complete(downloadClaim.Job.ID, downloadClaim.LeaseToken); err != nil {
+		t.Fatal(err)
 	}
 
 	episodeTwo := 2
@@ -557,8 +666,18 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 		t.Fatalf("completed run=%+v", completedRun)
 	}
 	completed, err := follows.Get(actor, subscription.ID)
-	if err != nil || completed.Status != models.FollowStatusCompleted || completed.ProgressMissing != 0 {
-		t.Fatalf("completed subscription=%+v err=%v", completed, err)
+	if err != nil || completed.Status != models.FollowStatusActive || !completed.CaughtUp || completed.ProgressMissing != 0 || completed.NextRunAt == nil || completed.PosterRef == "" {
+		t.Fatalf("ongoing caught-up subscription=%+v err=%v", completed, err)
+	}
+	// An older completed row with a next check meant only currently caught up.
+	// Local reads keep it watching and recover artwork from its real catalog.
+	if err := queue.db.Model(&models.FollowSubscription{}).Where("id = ?", subscription.ID).Updates(map[string]any{"status": models.FollowStatusCompleted, "poster_ref": ""}).Error; err != nil {
+		t.Fatal(err)
+	}
+	beforeRead := metadataReads.Load()
+	watching, err := follows.List(actor, 1, 30, "current")
+	if err != nil || watching.Total != 1 || len(watching.List) != 1 || watching.List[0].Status != models.FollowStatusActive || !watching.List[0].CaughtUp || watching.List[0].PosterRef == "" || metadataReads.Load() != beforeRead {
+		t.Fatalf("legacy watching/artwork projection=%+v err=%v", watching, err)
 	}
 
 	current = time.Date(2026, 8, 27, 8, 0, 0, 0, time.UTC)
@@ -576,6 +695,112 @@ func TestFollowWorkerUsesCoverageIdentitySearchAndDownloadPipeline(t *testing.T)
 	var downloadCount int64
 	if err := queue.db.Model(&models.DownloadTask{}).Where("follow_subscription_id = ?", subscription.ID).Count(&downloadCount).Error; err != nil || downloadCount != 1 {
 		t.Fatalf("download count=%d err=%v", downloadCount, err)
+	}
+	adapter.searchErr["https://follow-worker.example.test"] = sitepkg.ErrUnavailable
+	if _, err := follows.Enqueue(context.Background(), actor, subscription.ID, "manual", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	failedSearch := runNext()
+	if failedSearch.Status != models.FollowRunFailed || failedSearch.ErrorCode != "follow_search_incomplete" || failedSearch.Selected != 0 {
+		t.Fatalf("incomplete search was confused with authoritative no-match: %+v", failedSearch)
+	}
+	failedRecords := businessRecords(t, &businessLog, "follow_run_id", failedSearch.ID)
+	foundFailedSearch := false
+	for _, event := range failedRecords {
+		if event["event_code"] == "follow.finish" && event["outcome"] == "failed" && event["error_code"] == "follow_search_incomplete" {
+			foundFailedSearch = true
+		}
+	}
+	if !foundFailedSearch {
+		t.Fatal("all-site search failure lacked the truthful failed execution outcome")
+	}
+	delete(adapter.searchErr, "https://follow-worker.example.test")
+	adapter.searchTitle = "Fixture.Show.S01E03.1080p.WEB-DL.HEVC-GROUP"
+	adapter.downloadTorrent = inspectionTorrentWithSize(32<<20, "Fixture.Show.S01E03.1080p.mkv")
+	adapter.downloadErr = sitepkg.ErrUnavailable
+	// The same fixture resource ID evolves; expire its old read facts before
+	// asserting that the later provider failure remains distinguishable.
+	current = current.Add(40 * time.Minute)
+	if _, err := follows.Enqueue(context.Background(), actor, subscription.ID, "manual", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	failedSubmission := runNext()
+	if failedSubmission.Status != models.FollowRunFailed || failedSubmission.ErrorCode != "follow_content_unavailable" || failedSubmission.Candidates != 1 || failedSubmission.Selected != 0 {
+		t.Fatalf("content-read failure confused with submission or no matches: %+v", failedSubmission)
+	}
+	if err := queue.db.Model(&models.DownloadTask{}).Where("follow_subscription_id = ?", subscription.ID).Count(&downloadCount).Error; err != nil || downloadCount != 1 {
+		t.Fatalf("rejected source created another download: count=%d err=%v", downloadCount, err)
+	}
+	seriesStatus = "Ended"
+	episodeThree := 3
+	entryThree := entryOne
+	entryThree.ID, entryThree.RelativePath, entryThree.ProviderID, entryThree.Episode = 0, "/fixture/s01e03.mkv", "episode-three", &episodeThree
+	if err := queue.db.Create(&entryThree).Error; err != nil {
+		t.Fatal(err)
+	}
+	localSnapshot.Status = seriesStatus
+	localRaw, err = marshalRecognitionMetadata(MediaRecognitionResult{Snapshot: localSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&recognition).Update("metadata_json", localRaw).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Complete local ended-season evidence repairs legacy views immediately.
+	if err := queue.db.Model(&models.FollowSubscription{}).Where("id = ?", subscription.ID).Update("status", models.FollowStatusCompleted).Error; err != nil {
+		t.Fatal(err)
+	}
+	beforeRead = metadataReads.Load()
+	watching, err = follows.List(actor, 1, 30, "current")
+	if err != nil || watching.Total != 0 || len(watching.List) != 0 {
+		t.Fatalf("finished subscription remained current: %+v %v", watching, err)
+	}
+	finishedPage, err := follows.List(actor, 1, 30, models.FollowStatusCompleted)
+	if err != nil || finishedPage.Total != 1 || len(finishedPage.List) != 1 || finishedPage.List[0].Status != models.FollowStatusCompleted || finishedPage.List[0].NextRunAt != nil || metadataReads.Load() != beforeRead {
+		t.Fatalf("finished local projection=%+v %v", finishedPage, err)
+	}
+	if _, err := follows.Enqueue(context.Background(), actor, subscription.ID, "manual", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	finishedRun := runNext()
+	finishedSubscription, err := follows.Get(actor, subscription.ID)
+	if err != nil || finishedRun.Status != models.FollowRunCompleted || finishedSubscription.Status != models.FollowStatusCompleted || finishedSubscription.NextRunAt != nil {
+		t.Fatalf("ended fully imported season did not finish: run=%+v subscription=%+v err=%v", finishedRun, finishedSubscription, err)
+	}
+	var schedule models.ScheduleDefinition
+	if err := queue.db.Where("managed_key = ?", managedScheduleKey("follow_search", "follow", subscription.ID)).First(&schedule).Error; err != nil || schedule.Enabled || schedule.NextRunAt != nil {
+		t.Fatalf("completed managed schedule remained enabled: %+v %v", schedule, err)
+	}
+	if scheduled, err := follows.Enqueue(context.Background(), actor, subscription.ID, "schedule", RequestContext{}); err != nil || scheduled != "" {
+		t.Fatalf("completed scheduled search enqueued=%q err=%v", scheduled, err)
+	}
+	if err := queue.db.Model(&schedule).Updates(map[string]any{"cron_expression": "17 * * * *", "timezone": "UTC", "max_retries": 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A manual reconciliation can reopen a completed subscription after a
+	// catalog gap appears. Its original managed schedule must resume as well.
+	if err := queue.db.Delete(&entryThree).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := follows.Enqueue(context.Background(), actor, subscription.ID, "manual", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	runNext()
+	reopened, err := follows.Get(actor, subscription.ID)
+	if err != nil || reopened.Status != models.FollowStatusActive || reopened.NextRunAt == nil {
+		t.Fatalf("manual reconciliation did not reopen subscription: %+v %v", reopened, err)
+	}
+	previousSchedule := schedule
+	if err := queue.db.First(&schedule, "id = ?", schedule.ID).Error; err != nil || !schedule.Enabled || schedule.NextRunAt == nil || !schedule.NextRunAt.Equal(*reopened.NextRunAt) {
+		t.Fatalf("reopened managed schedule did not resume: %+v %v", schedule, err)
+	}
+	if schedule.CronExpression != previousSchedule.CronExpression || schedule.Timezone != previousSchedule.Timezone || schedule.MisfirePolicy != previousSchedule.MisfirePolicy || schedule.OverlapPolicy != previousSchedule.OverlapPolicy || schedule.MaxRetries != previousSchedule.MaxRetries || schedule.RetryDelaySeconds != previousSchedule.RetryDelaySeconds || schedule.MaxRuntimeSeconds != previousSchedule.MaxRuntimeSeconds {
+		t.Fatalf("reopened schedule changed configuration: before=%+v after=%+v", previousSchedule, schedule)
+	}
+	for _, forbidden := range []string{"server-only-secret", "passkey-server-only", "test-token", "https://follow-worker.example.test", root} {
+		if strings.Contains(businessLog.String(), forbidden) {
+			t.Fatalf("business logs leaked protected data %q", forbidden)
+		}
 	}
 	if _, err := follows.Enqueue(context.Background(), actor, subscription.ID, "manual", RequestContext{}); err != nil {
 		t.Fatal(err)

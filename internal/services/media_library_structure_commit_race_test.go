@@ -102,6 +102,9 @@ func TestStructureDiagnosisCommitFencesConcurrentCatalogChanges(t *testing.T) {
 			if err := s.queue.Complete(job.Job.ID, job.LeaseToken); err != nil {
 				t.Fatal(err)
 			}
+			if dto, err := s.diagnosticsForLibrary(context.Background(), current); err != nil || dto.Status != models.MediaLibraryStructureFailed || dto.ErrorCode != CodeMediaLibraryStructureUnavailable {
+				t.Fatalf("superseded diagnosis=%+v err=%v", dto, err)
+			}
 			if err := s.RecoverLegacyProjections(context.Background()); err != nil {
 				t.Fatalf("stale worker recovery: %v", err)
 			}

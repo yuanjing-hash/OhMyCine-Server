@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/nodeprotocol"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -46,6 +47,7 @@ type QueueService struct {
 	interrupt             func(string, string)
 	interruptAcknowledged func(string, string) error
 	retryAccepted         func(*gorm.DB, models.Job, time.Time) error
+	retryReplacement      func(*gorm.DB, models.Job, time.Time) (*models.Job, error)
 	events                *QueueEventHub
 	writeAdmission        *CatalogWriteAdmission
 }
@@ -61,9 +63,23 @@ func (s *QueueService) SetInterruptAcknowledged(fn func(string, string) error) {
 func (s *QueueService) SetRetryAccepted(fn func(*gorm.DB, models.Job, time.Time) error) {
 	s.retryAccepted = fn
 }
+func (s *QueueService) SetRetryReplacement(fn func(*gorm.DB, models.Job, time.Time) (*models.Job, error)) {
+	s.retryReplacement = fn
+}
 func (s *QueueService) SetEventHub(hub *QueueEventHub) { s.events = hub }
 func (s *QueueService) publish(job models.Job, eventType string) {
-	if s.events != nil {
+	if s.events == nil {
+		return
+	}
+	if eventType != "job.deleted" && job.JobType == "download" {
+		// Promotion/worker completion can hold a snapshot taken before Remove.
+		// Re-read the visibility tombstone so a delayed event cannot revive it.
+		var current models.Job
+		if err := s.db.Select("id", "history_cleared_at").First(&current, "id = ?", job.ID).Error; err != nil || current.HistoryClearedAt != nil {
+			return
+		}
+	}
+	if job.HistoryClearedAt == nil || eventType == "job.deleted" {
 		s.events.Publish(JobEvent{Type: eventType, JobID: job.ID, JobType: job.JobType, OwnerID: job.OwnerID, Status: job.Status, At: s.clock.Now()})
 	}
 }
@@ -293,6 +309,7 @@ type JobDTO struct {
 	OwnerID               *uint             `json:"owner_id"`
 	CreatedByKind         string            `json:"created_by_kind"`
 	JobType               string            `json:"job_type"`
+	Purpose               string            `json:"purpose,omitempty"`
 	Priority              int               `json:"priority"`
 	LanePosition          int64             `json:"lane_position"`
 	LaneRank              *int              `json:"lane_rank"`
@@ -321,6 +338,9 @@ type JobDTO struct {
 }
 
 func (s *QueueService) toDTO(job models.Job, action *models.JobActionRequest) JobDTO {
+	if job.JobType == "transfer" {
+		job.LastErrorMessage = transferFailureReason(job.LastErrorCode, job.LastErrorMessage)
+	}
 	dto := JobDTO{ID: job.ID, OwnerID: job.OwnerID, CreatedByKind: job.CreatedByKind, JobType: job.JobType, Priority: job.Priority, LanePosition: job.LanePosition, Revision: job.Revision, Status: job.Status, DisplayName: job.DisplayName, Provider: job.Provider, ResourceKey: job.ResourceKey, Progress: job.Progress, ProcessedItems: job.ProcessedItems, TotalItems: job.TotalItems, Speed: job.Speed, ETASeconds: job.ETASeconds, LastErrorCode: job.LastErrorCode, LastErrorMessage: job.LastErrorMessage, NextAttemptAt: job.NextAttemptAt, CancellationRequested: job.CancellationAsked, InterruptPending: job.InterruptStatus, AttemptCount: job.AttemptCount, CreatedAt: job.CreatedAt, UpdatedAt: job.UpdatedAt, StartedAt: job.StartedAt, FinishedAt: job.FinishedAt}
 	if action != nil && action.Response == "" {
 		var options []string
@@ -342,6 +362,8 @@ type JobListFilter struct {
 	CreatedTo   *time.Time
 	Page        int
 	PageSize    int
+
+	excludedJobType string
 }
 type JobPage struct {
 	List     []JobDTO `json:"list"`
@@ -379,6 +401,9 @@ func (s *QueueService) List(actor Actor, filter JobListFilter) (JobPage, error) 
 	}
 	if filter.JobType != "" {
 		query = query.Where("job_type = ?", filter.JobType)
+	}
+	if filter.excludedJobType != "" {
+		query = query.Where("job_type <> ?", filter.excludedJobType)
 	}
 	if filter.Provider != "" {
 		query = query.Where("provider = ?", filter.Provider)
@@ -450,6 +475,9 @@ func (s *QueueService) Attempts(actor Actor, id string) ([]models.JobAttempt, er
 	if err := s.db.Where("job_id = ?", id).Order("attempt_number DESC").Limit(200).Find(&attempts).Error; err != nil {
 		return nil, err
 	}
+	if job.JobType == "transfer" {
+		projectTransferAttemptErrors(attempts)
+	}
 	resources, err := jobResourceAccessRows(s.db, []models.Job{job})
 	if err != nil {
 		return nil, err
@@ -500,6 +528,9 @@ func (s *QueueService) domainDetail(id string) (JobDTO, []models.JobAttempt, []m
 	if err := s.db.Where("job_id = ?", id).Order("attempt_number DESC").Find(&attempts).Error; err != nil {
 		return JobDTO{}, nil, nil, err
 	}
+	if job.JobType == "transfer" {
+		projectTransferAttemptErrors(attempts)
+	}
 	timeline := make([]models.JobStatusEvent, 0)
 	if err := s.db.Where("job_id = ?", id).Order("id").Find(&timeline).Error; err != nil {
 		return JobDTO{}, nil, nil, err
@@ -533,7 +564,7 @@ func (s *QueueService) Reorder(actor Actor, jobType string, priority int, ordere
 	var jobs []models.Job
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var laneCount int64
-		if err := tx.Model(&models.Job{}).Where("job_type = ? AND priority = ? AND status = ?", jobType, priority, models.JobStatusQueued).Count(&laneCount).Error; err != nil {
+		if err := tx.Model(&models.Job{}).Where("job_type = ? AND priority = ? AND status = ? AND history_cleared_at IS NULL", jobType, priority, models.JobStatusQueued).Count(&laneCount).Error; err != nil {
 			return err
 		}
 		if laneCount != int64(len(ordered)) {
@@ -581,7 +612,7 @@ func (s *QueueService) Lane(actor Actor, jobType string, priority int) ([]JobDTO
 	if !actor.Can(authz.PermissionJobsReadAll) && !actor.Can(authz.PermissionJobsReadOwn) {
 		return nil, appError(CodePermissionDenied, "没有查看任务的权限", nil)
 	}
-	q := s.db.Where("job_type = ? AND priority = ? AND status = ?", jobType, priority, models.JobStatusQueued)
+	q := s.db.Where("job_type = ? AND priority = ? AND status = ? AND history_cleared_at IS NULL", jobType, priority, models.JobStatusQueued)
 	if !actor.Can(authz.PermissionJobsReadAll) {
 		q = q.Where("owner_id = ?", actor.User.ID)
 	}
@@ -605,17 +636,35 @@ func (s *QueueService) Lane(actor Actor, jobType string, priority int) ([]JobDTO
 func (s *QueueService) Control(actor Actor, id, action string, request RequestContext) (JobDTO, error) {
 	now := s.clock.Now()
 	var job models.Job
+	var replacementJob *models.Job
 	interruptAfterCommit := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&job, "id = ?", id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&job, "id = ? AND history_cleared_at IS NULL", id).Error; err != nil {
 			return queueNotFound(err)
 		}
 		if !s.canControl(actor, job.OwnerID) {
 			return appError(CodePermissionDenied, "没有控制任务的权限", nil)
 		}
+		if _, pending, err := pendingDownloadControlTask(tx, job); err != nil {
+			return err
+		} else if pending && action != "cancel" {
+			return appError(CodeQueueStateConflict, "原云端操作正在取消收尾，可移除记录并保留文件", nil)
+		}
 		from := job.Status
 		if job.InterruptStatus != "" {
 			return appError(CodeQueueStateConflict, "任务控制正在与下载器确认，请稍候", nil)
+		}
+		if action == "cancel" && job.JobType == "download" {
+			var task models.DownloadTask
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&task, "job_id = ?", job.ID).Error; err != nil {
+				return err
+			}
+			if downloadSubmissionUnconfirmed(task) || downloadPreparationNeedsControl(task) || task.LastErrorCode == downloadCancellationPending {
+				if err := savePendingDownloadControlTx(tx, &task, &job, false, actor.User.ID, now); err != nil {
+					return err
+				}
+				return s.audit.Record(tx, &actor.User.ID, "jobs.cancel", "job", job.ID, "success", map[string]any{"control_pending": true}, request)
+			}
 		}
 		updates := map[string]any{"revision": job.Revision + 1, "updated_at": now}
 		providerControl := (job.JobType == "download" || job.JobType == "seeding") && job.Provider != "" && job.Provider != models.DownloaderTypeFake
@@ -666,11 +715,35 @@ func (s *QueueService) Control(actor Actor, id, action string, request RequestCo
 				releaseLease(updates)
 			}
 		case "retry":
-			if from != models.JobStatusFailed {
+			if from != models.JobStatusFailed && !(from == models.JobStatusCancelled && job.JobType == "transfer") {
 				return appError(CodeQueueStateConflict, "仅失败任务可以重试", nil)
 			}
 			if err := authorizeJobContinuationTx(tx, actor, job); err != nil {
 				return err
+			}
+			if job.JobType == "transfer" {
+				if err := prepareTransferRetryTx(tx, job, now); err != nil {
+					return err
+				}
+				updates["cancellation_asked"] = false
+			}
+			if s.retryReplacement != nil {
+				replacement, err := s.retryReplacement(tx, job, now)
+				if err != nil {
+					return err
+				}
+				if replacement != nil {
+					// A proven non-acceptance is a new acquisition. Keep the
+					// historical operation and its immutable receipt untouched.
+					if err := recordJobEvent(tx, job.ID, "control.retry_replacement", from, from, &actor.User.ID, "", now); err != nil {
+						return err
+					}
+					if err := s.audit.Record(tx, &actor.User.ID, "jobs.retry", "job", job.ID, "success", map[string]any{"from": from, "to": from, "replacement_job_id": replacement.ID}, request); err != nil {
+						return err
+					}
+					replacementJob = replacement
+					return nil
+				}
 			}
 			updates["status"] = models.JobStatusQueued
 			updates["next_attempt_at"] = nil
@@ -741,6 +814,10 @@ func (s *QueueService) Control(actor Actor, id, action string, request RequestCo
 		s.interrupt(job.ID, action)
 	}
 	s.wake()
+	if replacementJob != nil {
+		s.publish(*replacementJob, "job.created")
+		return s.Get(actor, replacementJob.ID)
+	}
 	s.publish(job, "job.status_changed")
 	return s.Get(actor, id)
 }
@@ -993,9 +1070,10 @@ func (s *QueueService) UpdatePolicy(actor Actor, jobType string, revision uint64
 }
 
 type ClaimedJob struct {
-	Job        models.Job
-	Attempt    models.JobAttempt
-	LeaseToken string
+	Job                     models.Job
+	Attempt                 models.JobAttempt
+	LeaseToken              string
+	ObservationContinuation bool
 }
 
 func (s *QueueService) Claim(jobTypes []string) (*ClaimedJob, error) {
@@ -1011,6 +1089,7 @@ func (s *QueueService) Claim(jobTypes []string) (*ClaimedJob, error) {
 			return err
 		}
 		readinessCache := make(map[uint]MediaLibraryReadiness)
+		capacityCache := make(downloadClaimAdmissionCache)
 		for _, policy := range policies {
 			var active int64
 			if err := tx.Model(&models.Job{}).Where("job_type = ? AND status = ? AND lease_expires_at > ?", policy.JobType, models.JobStatusRunning, now).Count(&active).Error; err != nil {
@@ -1040,33 +1119,60 @@ func (s *QueueService) Claim(jobTypes []string) (*ClaimedJob, error) {
 						continue
 					}
 				}
+				admitted, admissionErr := admitDownloadJobTx(tx, candidate, now, capacityCache)
+				if admissionErr != nil {
+					return admissionErr
+				}
+				if !admitted {
+					continue
+				}
 				token, hash, err := newLeaseToken()
 				if err != nil {
 					return err
 				}
+				attempt, continuation, err := downloadObservationAttemptTx(tx, candidate)
+				if err != nil {
+					return err
+				}
+				nextAttempt := candidate.AttemptCount + 1
+				if continuation {
+					nextAttempt = candidate.AttemptCount
+				}
 				expires := now.Add(time.Duration(policy.LeaseSeconds) * time.Second)
-				result := tx.Model(&models.Job{}).Where("id = ? AND status = ? AND revision = ?", candidate.ID, models.JobStatusQueued, candidate.Revision).Updates(map[string]any{"status": models.JobStatusRunning, "revision": candidate.Revision + 1, "lease_token_hash": hash, "lease_expires_at": expires, "heartbeat_at": now, "started_at": gorm.Expr("COALESCE(started_at, ?)", now), "started_generation": candidate.Generation, "attempt_count": candidate.AttemptCount + 1, "updated_at": now})
+				result := tx.Model(&models.Job{}).Where("id = ? AND status = ? AND revision = ?", candidate.ID, models.JobStatusQueued, candidate.Revision).Updates(map[string]any{"status": models.JobStatusRunning, "revision": candidate.Revision + 1, "lease_token_hash": hash, "lease_expires_at": expires, "heartbeat_at": now, "started_at": gorm.Expr("COALESCE(started_at, ?)", now), "started_generation": candidate.Generation, "attempt_count": nextAttempt, "updated_at": now})
 				if result.Error != nil {
 					return result.Error
 				}
 				if result.RowsAffected != 1 {
 					continue
 				}
-				attempt := models.JobAttempt{JobID: candidate.ID, AttemptNumber: candidate.AttemptCount + 1, LeaseTokenHash: hash, Status: models.JobStatusRunning, StartedAt: now}
-				if err := tx.Create(&attempt).Error; err != nil {
-					return err
-				}
-				if err := recordJobEvent(tx, candidate.ID, "claimed", models.JobStatusQueued, models.JobStatusRunning, nil, "", now); err != nil {
-					return err
+				if continuation {
+					resumed := tx.Model(&models.JobAttempt{}).Where("id = ? AND job_id = ? AND attempt_number = ? AND lease_token_hash = ? AND status = ? AND safe_error_code = '' AND safe_error_message = '' AND finished_at IS NOT NULL", attempt.ID, candidate.ID, nextAttempt, attempt.LeaseTokenHash, models.JobStatusRetryWait).Updates(map[string]any{"lease_token_hash": hash, "status": models.JobStatusRunning, "finished_at": nil, "safe_error_code": "", "safe_error_message": ""})
+					if resumed.Error != nil {
+						return resumed.Error
+					}
+					if resumed.RowsAffected != 1 {
+						return appError(CodeQueueStateConflict, "状态核对的原执行记录已变化", nil)
+					}
+					attempt.LeaseTokenHash, attempt.Status, attempt.FinishedAt = hash, models.JobStatusRunning, nil
+					attempt.SafeErrorCode, attempt.SafeErrorMessage = "", ""
+				} else {
+					attempt = models.JobAttempt{JobID: candidate.ID, AttemptNumber: nextAttempt, LeaseTokenHash: hash, Status: models.JobStatusRunning, StartedAt: now}
+					if err := tx.Create(&attempt).Error; err != nil {
+						return err
+					}
+					if err := recordJobEvent(tx, candidate.ID, "claimed", models.JobStatusQueued, models.JobStatusRunning, nil, "", now); err != nil {
+						return err
+					}
 				}
 				candidate.Status = models.JobStatusRunning
 				candidate.Revision++
 				candidate.LeaseTokenHash = hash
 				candidate.LeaseExpiresAt = &expires
 				candidate.HeartbeatAt = &now
-				candidate.AttemptCount++
+				candidate.AttemptCount = nextAttempt
 				candidate.StartedGeneration = candidate.Generation
-				claimed = &ClaimedJob{Job: candidate, Attempt: attempt, LeaseToken: token}
+				claimed = &ClaimedJob{Job: candidate, Attempt: attempt, LeaseToken: token, ObservationContinuation: continuation}
 				return nil
 			}
 		}
@@ -1076,6 +1182,25 @@ func (s *QueueService) Claim(jobTypes []string) (*ClaimedJob, error) {
 		s.publish(claimed.Job, "job.status_changed")
 	}
 	return claimed, err
+}
+
+// A normal download observation yields its short lease, not its logical
+// acquisition attempt. Reopen only the exact same-generation, error-free wait;
+// failures, controls and expired leases always retain ordinary new-attempt rules.
+// Both Job and Attempt receive a fresh lease hash in Claim's writer transaction.
+func downloadObservationAttemptTx(tx *gorm.DB, job models.Job) (models.JobAttempt, bool, error) {
+	var attempt models.JobAttempt
+	if job.JobType != "download" || job.Status != models.JobStatusQueued || job.LastErrorCode != "" || job.LastErrorMessage != "" || job.InterruptStatus != "" || job.CancellationAsked || job.AttemptCount < 1 || job.StartedGeneration == 0 || job.StartedGeneration != job.Generation {
+		return attempt, false, nil
+	}
+	err := tx.Where("job_id = ? AND attempt_number = ?", job.ID, job.AttemptCount).Order("id DESC").First(&attempt).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.JobAttempt{}, false, nil
+	}
+	if err != nil {
+		return models.JobAttempt{}, false, err
+	}
+	return attempt, attempt.Status == models.JobStatusRetryWait && attempt.SafeErrorCode == "" && attempt.SafeErrorMessage == "" && attempt.FinishedAt != nil, nil
 }
 
 func newLeaseToken() (string, string, error) {
@@ -1261,13 +1386,22 @@ func (s *QueueService) Fail(id, token, code, message string) error {
 	return s.finishLease(id, token, models.JobStatusFailed, safeLabel(code, 96), safeLabel(message, 512), nil)
 }
 func (s *QueueService) RetryLater(id, token, code, message string, next time.Time) error {
+	_, err := s.scheduleRetry(id, token, code, message, next)
+	return err
+}
+func (s *QueueService) scheduleRetry(id, token, code, message string, next time.Time) (string, error) {
 	if err := validatePublicText(message); err != nil {
 		message = "任务执行失败，详细信息已隐藏"
 	}
-	return s.finishLease(id, token, models.JobStatusRetryWait, safeLabel(code, 96), safeLabel(message, 512), &next)
+	return s.finishLeaseWithStatus(id, token, models.JobStatusRetryWait, safeLabel(code, 96), safeLabel(message, 512), &next)
 }
 func (s *QueueService) finishLease(id, token, status, code, message string, next *time.Time) error {
+	_, err := s.finishLeaseWithStatus(id, token, status, code, message, next)
+	return err
+}
+func (s *QueueService) finishLeaseWithStatus(id, token, status, code, message string, next *time.Time) (string, error) {
 	now := s.clock.Now()
+	var finalStatus string
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		job, err := s.verifyLease(tx, id, token)
 		if err != nil {
@@ -1276,7 +1410,18 @@ func (s *QueueService) finishLease(id, token, status, code, message string, next
 		if job.InterruptStatus != "" {
 			return s.acknowledgeInterruptTx(tx, job, now)
 		}
-		finalStatus := status
+		pendingControl, cancelled, controlErr := downloadControlCompletion(tx, job)
+		if controlErr != nil {
+			return controlErr
+		}
+		if pendingControl {
+			status, code, message = models.JobStatusRetryWait, downloadCancellationPending, downloadControlMessage(job.PayloadJSON)
+			retry := now.Add(time.Minute)
+			next = &retry
+		} else if cancelled {
+			status, code, message, next = models.JobStatusCancelled, "", "", nil
+		}
+		finalStatus = status
 		finished := any(now)
 		if status == models.JobStatusRetryWait {
 			finished = nil
@@ -1296,6 +1441,9 @@ func (s *QueueService) finishLease(id, token, status, code, message string, next
 				finalStatus = models.JobStatusFailed
 				finished = now
 				next = nil
+				if job.JobType == "transfer" {
+					message = transferFailureReason(code, message) + "，已达到自动重试上限"
+				}
 			}
 		}
 		if status == models.JobStatusCompleted && job.Generation > job.StartedGeneration {
@@ -1303,7 +1451,22 @@ func (s *QueueService) finishLease(id, token, status, code, message string, next
 			finished = nil
 			failureRetryCount = 0
 		}
+		if finalStatus == models.JobStatusFailed && job.JobType == "download" {
+			message = terminalDownloadFailureMessage(code, message)
+			if err := finalizeFailedDownloadTx(tx, job, code, message, now); err != nil {
+				return err
+			}
+		}
+		var observationPosition int64
+		if job.JobType == "download" && finalStatus == models.JobStatusRetryWait && code == "" {
+			if err := tx.Model(&models.Job{}).Where("job_type = ? AND priority = ?", job.JobType, job.Priority).Select("COALESCE(MAX(lane_position),0)").Scan(&observationPosition).Error; err != nil {
+				return err
+			}
+		}
 		updates := map[string]any{"status": finalStatus, "revision": job.Revision + 1, "failure_retry_count": failureRetryCount, "last_error_code": code, "last_error_message": message, "next_attempt_at": next, "finished_at": finished, "updated_at": now}
+		if observationPosition > 0 {
+			updates["lane_position"] = observationPosition + 1000
+		}
 		if finalStatus == models.JobStatusQueued {
 			updates["history_cleared_at"] = nil
 		}
@@ -1314,8 +1477,10 @@ func (s *QueueService) finishLease(id, token, status, code, message string, next
 		if err := finalizeTerminalNoIOCatalogJobTx(tx, job.ID); err != nil {
 			return err
 		}
-		if err := recordJobEvent(tx, id, "worker.finished", models.JobStatusRunning, finalStatus, nil, code, now); err != nil {
-			return err
+		if !(job.JobType == "download" && finalStatus == models.JobStatusRetryWait && code == "" && message == "") {
+			if err := recordJobEvent(tx, id, "worker.finished", models.JobStatusRunning, finalStatus, nil, code, now); err != nil {
+				return err
+			}
 		}
 		return closeAttempt(tx, job, finalStatus, code, message, now)
 	})
@@ -1326,7 +1491,7 @@ func (s *QueueService) finishLease(id, token, status, code, message string, next
 			s.publish(job, "job.status_changed")
 		}
 	}
-	return err
+	return finalStatus, err
 }
 
 // Credential/readiness waits are blocked on user or external state rather than
@@ -1334,7 +1499,7 @@ func (s *QueueService) finishLease(id, token, status, code, message string, next
 // the ordinary bounded failure budget. Empty-code retry_at is scheduled work.
 func retryWaitConsumesFailureBudget(code string) bool {
 	switch strings.TrimSpace(code) {
-	case "", "pan115_auth_expired", "pan115_cookie_invalid", "credentials_required", "media_library_not_ready", "download_tracking_persist_wait":
+	case "", "offline_clock_unknown", "transfer_reconciliation_pending", "node_execution_stop_pending", "node_execution_exit_unknown", "node_execution_control_upgrade_required", nodeprotocol.ErrorReconciliationNeeded, nodeprotocol.ErrorExportPreparing, downloadCancellationPending, "downloader_submission_unconfirmed", "downloader_submit_unknown", "downloader_selection_result_unknown", "downloader_share_result_unknown", "pan115_auth_expired", "pan115_cookie_invalid", "credentials_required", "media_library_not_ready", "download_tracking_persist_wait", quarkReorganizationPending, quarkStructurePending, CodeMediaUpgradePending, CodeMediaUpgradeSeedingBusy, "media_upgrade_artifacts_pending":
 		return false
 	default:
 		return true
@@ -1342,6 +1507,18 @@ func retryWaitConsumesFailureBudget(code string) bool {
 }
 
 func (s *QueueService) acknowledgeInterruptTx(tx *gorm.DB, job models.Job, now time.Time) error {
+	if _, pending, err := pendingDownloadControlTask(tx, job); err != nil {
+		return err
+	} else if pending {
+		message := downloadControlMessage(job.PayloadJSON)
+		updates := map[string]any{"status": models.JobStatusRetryWait, "interrupt_status": "", "cancellation_asked": false, "revision": job.Revision + 1, "next_attempt_at": now.Add(time.Minute), "finished_at": nil, "last_error_code": downloadCancellationPending, "last_error_message": message, "updated_at": now}
+		releaseLease(updates)
+		if err := tx.Model(&job).Updates(updates).Error; err != nil {
+			return err
+		}
+		return closeAttempt(tx, job, models.JobStatusRetryWait, downloadCancellationPending, message, now)
+	}
+
 	updates := map[string]any{"status": job.InterruptStatus, "interrupt_status": "", "cancellation_asked": false, "revision": job.Revision + 1, "checkpoint_json": clearProviderControlOrigin(job.CheckpointJSON), "last_error_code": "", "last_error_message": "", "updated_at": now}
 	if job.InterruptStatus == models.JobStatusCancelled {
 		updates["finished_at"] = now
@@ -1406,13 +1583,19 @@ func (s *QueueService) RecoverExpiredLeases() error {
 			status := models.JobStatusRetryWait
 			next := any(now)
 			code := codeQueueWorkerLeaseExpired
-			message := "Worker connection was lost; the job will resume from its checkpoint."
+			message := "任务执行中断，将从上次保存的进度继续"
 			pendingInterrupt := job.InterruptStatus == models.JobStatusPaused || job.InterruptStatus == models.JobStatusCancelled
-			if pendingInterrupt {
+			_, controlPending, controlErr := pendingDownloadControlTask(tx, job)
+			if controlErr != nil {
+				return controlErr
+			}
+			if controlPending {
+				status, next, code, message = models.JobStatusQueued, nil, downloadCancellationPending, downloadControlMessage(job.PayloadJSON)
+			} else if pendingInterrupt {
 				status = models.JobStatusQueued
 				next = nil
 				code = "worker_interrupt_recovered"
-				message = "Worker control was interrupted and will be reconciled with the provider."
+				message = "任务控制操作中断，已重新排队等待核对"
 			} else {
 				streak, err := consecutiveLeaseExpiryAttempts(tx, job.ID, job.AttemptCount-1, policy.MaxAttempts)
 				if err != nil {
@@ -1421,6 +1604,7 @@ func (s *QueueService) RecoverExpiredLeases() error {
 				if streak+1 >= policy.MaxAttempts {
 					status = models.JobStatusFailed
 					next = nil
+					message = "任务执行连续中断，已达到自动重试上限"
 				}
 			}
 			updates := map[string]any{"status": status, "revision": job.Revision + 1, "next_attempt_at": next, "last_error_code": code, "last_error_message": message, "updated_at": now}
@@ -1428,7 +1612,7 @@ func (s *QueueService) RecoverExpiredLeases() error {
 				updates["interrupt_status"] = ""
 				updates["cancellation_asked"] = false
 			}
-			if status == models.JobStatusCancelled {
+			if status == models.JobStatusCancelled || status == models.JobStatusFailed {
 				updates["finished_at"] = now
 			}
 			releaseLease(updates)
@@ -1442,6 +1626,23 @@ func (s *QueueService) RecoverExpiredLeases() error {
 				return err
 			}
 			job.Status = status
+			recovered = append(recovered, job)
+		}
+
+		var unresolved []models.Job
+		if err := tx.Model(&models.Job{}).Select("jobs.*").Joins("JOIN download_tasks t ON t.job_id=jobs.id AND t.owner_id=jobs.owner_id").Where("jobs.job_type = 'download' AND jobs.status = ? AND t.phase = ? AND t.provider_task_id = '' AND jobs.last_error_code IN ?", models.JobStatusFailed, models.DownloadTaskStatusSubmitting, []string{"downloader_submission_unconfirmed", "downloader_submit_unknown", "downloader_selection_result_unknown", "downloader_share_result_unknown"}).Limit(200).Find(&unresolved).Error; err != nil {
+			return err
+		}
+		for _, job := range unresolved {
+			updates := map[string]any{"status": models.JobStatusRetryWait, "next_attempt_at": now.Add(time.Minute), "finished_at": nil, "revision": job.Revision + 1, "updated_at": now}
+			releaseLease(updates)
+			if err := tx.Model(&job).Updates(updates).Error; err != nil {
+				return err
+			}
+			if err := recordJobEvent(tx, job.ID, "download.original_reconciliation_recovered", models.JobStatusFailed, models.JobStatusRetryWait, nil, job.LastErrorCode, now); err != nil {
+				return err
+			}
+			job.Status = models.JobStatusRetryWait
 			recovered = append(recovered, job)
 		}
 
@@ -1467,11 +1668,12 @@ func (s *QueueService) RecoverExpiredLeases() error {
 				continue
 			}
 			updates := map[string]any{
-				"status":          models.JobStatusQueued,
-				"revision":        job.Revision + 1,
-				"next_attempt_at": nil,
-				"finished_at":     nil,
-				"updated_at":      now,
+				"status":             models.JobStatusQueued,
+				"revision":           job.Revision + 1,
+				"next_attempt_at":    nil,
+				"finished_at":        nil,
+				"last_error_message": "任务执行中断，已重新排队等待恢复",
+				"updated_at":         now,
 			}
 			releaseLease(updates)
 			if err := tx.Model(&job).Updates(updates).Error; err != nil {

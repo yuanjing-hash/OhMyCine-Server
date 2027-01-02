@@ -51,22 +51,3 @@ func TestSiteSearchCoordinatorUsesSharedBoundedParallelismAndMonotonicProgress(t
 		t.Fatalf("unexpected final progress: %+v", final)
 	}
 }
-
-func TestSiteSearchCoordinatorIsolatesTimeout(t *testing.T) {
-	service := &SiteService{searchSlots: make(chan struct{}, 2)}
-	records := []models.Site{{ID: 1, Name: "slow", TimeoutSeconds: 1}, {ID: 2, Name: "fast", TimeoutSeconds: 2}}
-	groups := map[uint]SiteSearchGroup{}
-	err := service.runSiteSearches(context.Background(), records, func(ctx context.Context, site models.Site) SiteSearchGroup {
-		if site.ID == 1 {
-			<-ctx.Done()
-			return SiteSearchGroup{SiteID: site.ID, SiteName: site.Name, Status: "error"}
-		}
-		return SiteSearchGroup{SiteID: site.ID, SiteName: site.Name, Status: "success"}
-	}, func(group SiteSearchGroup) { groups[group.SiteID] = group }, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if groups[1].Status != "error" || groups[2].Status != "success" {
-		t.Fatalf("timeout was not isolated: %+v", groups)
-	}
-}

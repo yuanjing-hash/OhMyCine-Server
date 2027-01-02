@@ -36,6 +36,11 @@ type InterruptibleWorker interface {
 type StoppedWorkRecovery interface {
 	RecoverStoppedWork(context.Context, uint64) (uint64, error)
 }
+
+// DeadlineMaintenance performs bounded original-operation observations outside
+// transactions, then serializes a local decision independently of worker capacity.
+type DeadlineMaintenance interface{ ExpireOfflineDeadlines(context.Context) error }
+type OfflineStopRecovery interface{ RecoverOfflineStops(context.Context) error }
 type WorkerFunc func(context.Context, JobRuntime, ClaimedJob) WorkerResult
 
 func (f WorkerFunc) Run(ctx context.Context, runtime JobRuntime, job ClaimedJob) WorkerResult {
@@ -168,6 +173,45 @@ func (s *Scheduler) Start(parent context.Context) error {
 	go s.loop(ctx)
 	for _, kind := range s.registry.Types() {
 		worker, _ := s.registry.Get(kind)
+		if maintenance, ok := worker.(DeadlineMaintenance); ok {
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for {
+					batch, stop := context.WithTimeout(ctx, 5*time.Second)
+					err := maintenance.ExpireOfflineDeadlines(batch)
+					stop()
+					if err != nil && ctx.Err() == nil {
+						s.log.Warn().Str("error_code", "offline_deadline_maintenance_failed").Msg("离线限时状态维护暂未完成，将重试原任务")
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		}
+		if recovery, ok := worker.(OfflineStopRecovery); ok {
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				ticker := time.NewTicker(15 * time.Second)
+				defer ticker.Stop()
+				for {
+					batch, stop := context.WithTimeout(ctx, 30*time.Second)
+					_ = recovery.RecoverOfflineStops(batch)
+					stop()
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		}
 		if recovery, ok := worker.(StoppedWorkRecovery); ok {
 			s.wg.Add(1)
 			go s.recoverStoppedLoop(ctx, recovery)
@@ -302,7 +346,12 @@ func (s *Scheduler) dispatch(ctx context.Context) {
 			continue
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
-		serverlog.OperationTaskQueue.Event(s.log.Info()).Str("job_id", claimed.Job.ID).Str("job_type", claimed.Job.JobType).Int("attempt", claimed.Job.AttemptCount).Msg(serverlog.OperationTaskQueue.Message("任务开始执行"))
+		fields := map[string]any{"job_id": claimed.Job.ID, "attempt_number": claimed.Job.AttemptCount, "generation": claimed.Job.StartedGeneration}
+		if claimed.Job.OwnerID != nil {
+			fields["user_id"] = *claimed.Job.OwnerID
+		}
+		workerCtx = serverlog.WithBusinessFields(workerCtx, fields)
+		serverlog.OperationTaskQueue.Event(queueExecutionLog(s.log, *claimed)).Str("job_id", claimed.Job.ID).Str("job_type", claimed.Job.JobType).Int("attempt", claimed.Job.AttemptCount).Msg(serverlog.OperationTaskQueue.Message("任务开始执行"))
 		s.runningMu.Lock()
 		s.running[claimed.Job.ID] = runningWork{cancel: cancel, worker: worker, job: *claimed}
 		s.runningMu.Unlock()
@@ -408,8 +457,13 @@ func (s *Scheduler) dispatch(ctx context.Context) {
 				}
 			}
 			if result.RetryAt != nil {
-				if err := s.queue.RetryLater(job.Job.ID, job.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt); err != nil {
+				status, err := s.queue.scheduleRetry(job.Job.ID, job.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt)
+				if err != nil {
 					serverlog.OperationTaskQueue.Event(s.log.Error()).Str("job_id", job.Job.ID).Str("job_type", job.Job.JobType).Str("error_code", "queue_retry_persist_failed").Msg(serverlog.OperationTaskQueue.Message("重试状态保存失败"))
+				} else if status == models.JobStatusFailed {
+					serverlog.OperationTaskQueue.Event(s.log.Error()).Str("job_id", job.Job.ID).Str("job_type", job.Job.JobType).Str("error_code", result.ErrorCode).Msg(serverlog.OperationTaskQueue.Message("任务已达到自动重试上限"))
+				} else if status != models.JobStatusRetryWait {
+					return
 				} else if result.ErrorCode != "" {
 					serverlog.OperationTaskQueue.Event(s.log.Warn()).Str("job_id", job.Job.ID).Str("job_type", job.Job.JobType).Str("error_code", result.ErrorCode).Time("retry_at", *result.RetryAt).Msg(serverlog.OperationTaskQueue.Message("任务已安排重试"))
 				} else {
@@ -437,6 +491,13 @@ func (s *Scheduler) dispatch(ctx context.Context) {
 type workerRuntime struct {
 	queue *QueueService
 	job   ClaimedJob
+}
+
+func queueExecutionLog(log zerolog.Logger, claim ClaimedJob) *zerolog.Event {
+	if claim.ObservationContinuation {
+		return log.Debug()
+	}
+	return log.Info()
 }
 
 func (r workerRuntime) Heartbeat(progress *float64, processed, total *int64, speed *float64, eta *int64) error {

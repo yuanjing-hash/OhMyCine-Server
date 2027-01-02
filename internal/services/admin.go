@@ -13,6 +13,7 @@ import (
 
 type AdminService struct {
 	catalogStore *CatalogSnapshotStore
+	metadata     *MetadataSettingsService
 	db           *gorm.DB
 	authz        *AuthorizationService
 	auth         *AuthService
@@ -21,6 +22,10 @@ type AdminService struct {
 
 func NewAdminService(db *gorm.DB, authorization *AuthorizationService, auth *AuthService, audit *AuditService) *AdminService {
 	return &AdminService{db: db, authz: authorization, auth: auth, audit: audit}
+}
+
+func (s *AdminService) SetMetadataSettingsService(metadata *MetadataSettingsService) {
+	s.metadata = metadata
 }
 
 type RoleSummary struct {
@@ -167,7 +172,8 @@ func validateAuthorizationResource(db *gorm.DB, resourceType, resourceID string)
 
 func (s *AdminService) ListUsers() ([]UserSummary, error) {
 	var users []models.User
-	if err := s.db.Order("id").Find(&users).Error; err != nil {
+	// Unranked accounts keep creation order after the last saved position.
+	if err := s.db.Order("is_owner DESC, sort_order IS NULL, sort_order, id").Find(&users).Error; err != nil {
 		return nil, err
 	}
 	result := make([]UserSummary, 0, len(users))
@@ -183,6 +189,50 @@ func (s *AdminService) ListUsers() ([]UserSummary, error) {
 		result = append(result, UserSummary{ID: user.ID, Username: user.Username, DisplayName: user.DisplayName, Status: user.Status, IsOwner: user.IsOwner, Roles: roles, AuthorizationRules: rules, LastLoginAt: user.LastLoginAt, CreatedAt: user.CreatedAt})
 	}
 	return result, nil
+}
+
+func (s *AdminService) ReorderUsers(actor Actor, ids []uint, request RequestContext) error {
+	if !actor.Can(authz.PermissionUsersRead) || !actor.Can(authz.PermissionUsersUpdate) {
+		return appError(CodePermissionDenied, "无权调整用户顺序", nil)
+	}
+	if len(ids) == 0 {
+		return appError(CodeInvalidRequest, "用户顺序不能为空", nil)
+	}
+	positions := make(map[uint]int, len(ids))
+	for index, id := range ids {
+		if id == 0 || positions[id] != 0 {
+			return appError(CodeInvalidRequest, "用户顺序包含无效或重复的账号", nil)
+		}
+		positions[id] = index + 1
+	}
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var users []models.User
+		if err := tx.Select("id", "is_owner", "sort_order").Find(&users).Error; err != nil {
+			return err
+		}
+		if len(users) != len(ids) {
+			return appError(CodeConflict, "用户列表已变化，请刷新后重试", nil)
+		}
+		for _, user := range users {
+			position, ok := positions[user.ID]
+			if !ok {
+				return appError(CodeConflict, "用户列表已变化，请刷新后重试", nil)
+			}
+			if user.IsOwner {
+				if position != 1 {
+					return appError(CodeInvalidRequest, "超级管理员必须排在首位", nil)
+				}
+				continue
+			}
+			if user.SortOrder != nil && *user.SortOrder == position {
+				continue
+			}
+			if err := tx.Model(&user).UpdateColumn("sort_order", position).Error; err != nil {
+				return err
+			}
+		}
+		return s.audit.Record(tx, &actor.User.ID, "users.reorder", "user", "all", "success", map[string]any{"count": len(ids)}, request)
+	})
 }
 
 type CreateUserInput struct {
@@ -325,17 +375,54 @@ func (s *AdminService) DeleteUser(actor Actor, userID uint, request RequestConte
 		if user.IsOwner {
 			return appError(CodeOwnerProtected, "实例 owner 不能被删除", nil)
 		}
-		if err := tx.Where("user_id = ?", userID).Delete(&models.UserResourceAccessPolicy{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Delete(&user).Error; err != nil {
-			return err
+		if err := removeAccount(tx, userID); err != nil {
+			return appError(CodeInternalError, "清理账户关联数据失败，未删除账户", err)
 		}
 		if err := s.ensureAdminRemains(tx); err != nil {
 			return err
 		}
 		return s.audit.Record(tx, &actor.User.ID, "users.delete", "user", uintID(user.ID), "success", map[string]any{"username": user.Username}, request)
 	})
+}
+
+// Jobs and media operations retain their original owner ID, including after
+// history is cleared. Keep only an anonymous, non-login identity for those FKs.
+func removeAccount(tx *gorm.DB, userID uint) error {
+	// Soft deletion does not fire ON DELETE CASCADE. Remove the account's
+	// private data and schedules here, in the same transaction as the audit.
+	for _, statement := range []string{
+		"DELETE FROM sessions WHERE user_id = ?",
+		"DELETE FROM device_tokens WHERE user_id = ?",
+		"DELETE FROM user_roles WHERE user_id = ?",
+		"DELETE FROM user_authorization_rules WHERE user_id = ?",
+		"DELETE FROM user_resource_access_policies WHERE user_id = ?",
+		"DELETE FROM schedule_definitions WHERE owner_id = ?",
+		"DELETE FROM follow_subscriptions WHERE owner_id = ?",
+		"DELETE FROM media_acquisitions WHERE owner_id = ?",
+		"DELETE FROM media_catalog_deletion_previews WHERE actor_id = ?",
+		"DELETE FROM media_library_structure_repair_drafts WHERE owner_id = ?",
+		"DELETE FROM media_library_structure_review_sessions WHERE owner_id = ?",
+		"DELETE FROM notification_receipts WHERE user_id = ?",
+		"DELETE FROM player_media_collections WHERE owner_id = ?",
+		"DELETE FROM player_media_favorites WHERE user_id = ?",
+		"DELETE FROM player_playback_history WHERE user_id = ?",
+		"DELETE FROM player_playback_history_revisions WHERE user_id = ?",
+		"DELETE FROM plugin_browser_states WHERE owner_id = ?",
+		"DELETE FROM plugin_install_previews WHERE created_by = ?",
+		"DELETE FROM plugin_online_playback_receipts WHERE user_id = ?",
+		"DELETE FROM plugin_resource_claims WHERE owner_id = ?",
+	} {
+		if err := tx.Exec(statement, userID).Error; err != nil {
+			return err
+		}
+	}
+	// ':' is outside the allowed username alphabet. Reusing the original
+	// name creates a new account with a new ID and no access to this history.
+	return tx.Model(&models.User{}).Where("id = ?", userID).Updates(map[string]any{
+		"username": "", "username_normalized": "deleted:" + uintID(userID), "display_name": "已删除用户",
+		"password_hash": "", "last_login_at": nil, "status": models.UserStatusDisabled,
+		"authz_version": gorm.Expr("authz_version + 1"), "deleted_at": tx.NowFunc().UTC(),
+	}).Error
 }
 
 func (s *AdminService) ReplaceUserRoles(actor Actor, userID uint, roleIDs []uint, request RequestContext) error {

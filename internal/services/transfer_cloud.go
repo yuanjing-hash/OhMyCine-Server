@@ -15,7 +15,9 @@ import (
 	serverlog "github.com/yuanjing-hash/OhMyCine-Server/internal/logging"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud/quark"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/nodeprotocol"
 	"gorm.io/gorm"
 )
 
@@ -29,6 +31,7 @@ const (
 type cloudTransferState struct {
 	Version         int                               `json:"version"`
 	Directories     map[string]string                 `json:"directories"`
+	DirectoryOnly   bool                              `json:"directory_only,omitempty"`
 	TempDirectoryID string                            `json:"temp_directory_id,omitempty"`
 	Items           map[string]cloudTransferItemState `json:"items"`
 	ManagedRoot     string                            `json:"managed_root,omitempty"`
@@ -57,18 +60,24 @@ func cloudDirectoryAttemptFromContext(ctx context.Context) *cloudDirectoryAttemp
 }
 
 type materializedItemState struct {
-	RelativePath string `json:"relative_path"`
-	Size         int64  `json:"size"`
-	SHA1         string `json:"sha1,omitempty"`
-	Status       string `json:"status"`
+	RelativePath     string     `json:"relative_path"`
+	Size             int64      `json:"size"`
+	SHA1             string     `json:"sha1,omitempty"`
+	Status           string     `json:"status"`
+	DigestVersion    int        `json:"digest_version,omitempty"`
+	DigestAlgorithm  string     `json:"digest_algorithm,omitempty"`
+	DigestValue      string     `json:"digest_value,omitempty"`
+	SourceRevision   string     `json:"source_revision,omitempty"`
+	SourceModifiedAt *time.Time `json:"source_modified_at,omitempty"`
 }
 
 type cloudTransferItemState struct {
-	SourceID       string `json:"source_id"`
-	CurrentID      string `json:"current_id,omitempty"`
-	TargetParentID string `json:"target_parent_id,omitempty"`
-	TargetName     string `json:"target_name,omitempty"`
-	Status         string `json:"status"`
+	SourceID       string                      `json:"source_id"`
+	CurrentID      string                      `json:"current_id,omitempty"`
+	TargetParentID string                      `json:"target_parent_id,omitempty"`
+	TargetName     string                      `json:"target_name,omitempty"`
+	Status         string                      `json:"status"`
+	ContentDigest  *nodeprotocol.ContentDigest `json:"content_digest,omitempty"`
 }
 
 // cloudTransferBatchIntent is private durable state. Provider identities and
@@ -111,19 +120,23 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 	if w.service.connections == nil || download.TargetConnectionID == nil || download.TargetStorageID == nil || download.StagingStorageID == nil || strings.TrimSpace(download.TargetProviderRootID) == "" {
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_snapshot_invalid", false, nil))
 	}
-	if download.ProviderType != models.DownloaderTypePan115Offline || (download.TransferMode != models.MediaLibraryTransferMove && download.TransferMode != models.MediaLibraryTransferCopy) {
+	if (download.ProviderType != models.DownloaderTypePan115Offline && download.ProviderType != models.DownloaderTypeQuarkShare) || (download.TransferMode != models.MediaLibraryTransferMove && download.TransferMode != models.MediaLibraryTransferCopy) {
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_mode_invalid", false, nil))
 	}
 	connection, driver, err := w.service.connections.driver(*download.TargetConnectionID)
 	if err != nil {
 		return w.cloudFailure(task, err)
 	}
+	driver, err = transferCloudDriver(driver, task.ID)
+	if err != nil {
+		return w.cloudFailure(task, err)
+	}
 	mutations, ok := driver.(cloudpkg.MutationDriver)
-	if !ok || connection.Provider != cloudpkg.ProviderPan115 {
+	if !ok || (connection.Provider != cloudpkg.ProviderPan115 && connection.Provider != cloudpkg.ProviderQuark) {
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_capability_missing", false, nil))
 	}
 	capabilities := mutations.Capabilities()
-	if !capabilities.CreateDirectory || !capabilities.Rename || !capabilities.Recycle || (download.TransferMode == models.MediaLibraryTransferMove && !capabilities.Move) || (download.TransferMode == models.MediaLibraryTransferCopy && !capabilities.Copy) {
+	if !capabilities.CreateDirectory || !capabilities.Rename || (connection.Provider == cloudpkg.ProviderPan115 && !capabilities.Recycle) || (download.TransferMode == models.MediaLibraryTransferMove && !capabilities.Move) || (download.TransferMode == models.MediaLibraryTransferCopy && !capabilities.Copy) {
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_capability_missing", false, nil))
 	}
 	batchMutations, _ := driver.(cloudpkg.BatchMutationDriver)
@@ -135,7 +148,7 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 	if err := w.service.db.First(&targetStorage, *download.TargetStorageID).Error; err != nil {
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_target_missing", false, err))
 	}
-	if sourceStorage.Type != models.StorageTypePan115 || targetStorage.Type != models.StorageTypePan115 || sourceStorage.ConnectionID == nil || targetStorage.ConnectionID == nil || *sourceStorage.ConnectionID != *download.TargetConnectionID || *targetStorage.ConnectionID != *download.TargetConnectionID {
+	if sourceStorage.Type != connection.Provider || targetStorage.Type != connection.Provider || sourceStorage.ConnectionID == nil || targetStorage.ConnectionID == nil || *sourceStorage.ConnectionID != *download.TargetConnectionID || *targetStorage.ConnectionID != *download.TargetConnectionID {
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_boundary_invalid", false, nil))
 	}
 	targetBasePath, _ := joinProviderPath(targetStorage.RootDisplayPath, download.TargetRelativeRoot)
@@ -154,9 +167,6 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 		return w.cloudFailure(task, cloudTransferError("cloud_transfer_state_invalid", false, err))
 	}
 	state.Directories["."] = targetRoot.ID
-	if err := w.persistCloudState(&task, state, models.TransferTaskStatusPlanning, task.ProcessedFiles, nil); err != nil {
-		return w.cloudFailure(task, cloudTransferError("transfer_state_persist_failed", true, err))
-	}
 
 	summaryPlan := make([]transferPlanItem, 0, len(targets))
 	for _, target := range targets {
@@ -170,14 +180,6 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 	if err != nil {
 		return w.cloudFailure(task, cloudTransferError("transfer_plan_invalid", false, err))
 	}
-	if err := w.service.db.Model(&task).Updates(map[string]any{"plan_summary_json": encodedSummary, "total_files": len(targets), "updated_at": time.Now().UTC()}).Error; err != nil {
-		return w.cloudFailure(task, cloudTransferError("transfer_state_persist_failed", true, err))
-	}
-	task.PlanSummaryJSON, task.TotalFiles = encodedSummary, len(targets)
-	if err := w.persistCloudState(&task, state, models.TransferTaskStatusCheckingDirectories, completedCloudItems(state), &encodedSummary); err != nil {
-		return w.cloudFailure(task, cloudTransferError("transfer_state_persist_failed", true, err))
-	}
-	serverlog.OperationPan115CloudTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Int("files", len(targets)).Msg(serverlog.OperationPan115CloudTransfer.Message("已完成命名规划，开始检查目标目录"))
 
 	for _, target := range targets {
 		if err := validateCloudTargetItem(target); err != nil {
@@ -190,11 +192,12 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 	// Build the directory DAG before any move/copy. A season or title directory
 	// shared by many files is reconciled exactly once per attempt instead of
 	// paying a provider Stat/List round trip for every episode.
-	permit, err := enterCatalogPhysicalWrite(ctx, w.service.db, CatalogPhysicalWriteInput{LibraryID: task.LibraryID, OwnerKind: CatalogPhysicalTransfer, OwnerID: task.ID, Job: &job})
+	permit, err := w.beginCloudDirectoryChecks(ctx, job, &task, &state, encodedSummary, len(targets))
 	if err != nil {
-		return w.cloudFailure(task, cloudTransferError("transfer_write_admission_failed", true, err))
+		return w.cloudFailure(task, err)
 	}
-	defer quiesceCatalogPhysicalWrite(w.service.db, permit, w.service.log)
+	defer w.ackCloudTransferExit(permit)
+	serverlog.OperationMediaTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Int("files", len(targets)).Msg(serverlog.OperationMediaTransfer.Message("已完成命名规划，开始检查目标目录"))
 	validatedDirectories := map[string]struct{}{".": {}}
 	for _, directory := range uniqueCloudTargetDirectories(targets) {
 		if _, err := w.ensureCloudDirectory(ctx, mutations, &task, &state, directory, validatedDirectories); err != nil {
@@ -214,8 +217,11 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 		return w.cloudFailure(task, err)
 	}
 	if len(conflicts) > 0 && policy == models.MediaLibraryConflictAsk {
-		serverlog.OperationPan115CloudTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Int("conflicts", len(conflicts)).Msg(serverlog.OperationPan115CloudTransfer.Message("等待处理云端同名文件"))
-		return WorkerResult{Wait: &WaitForAction{ActionType: "transfer_conflict", Prompt: "目标媒体库存在同名文件，请选择处理方式", Options: []string{models.MediaLibraryConflictOverwrite, models.MediaLibraryConflictSkip, models.MediaLibraryConflictRename}, Preview: map[string]string{"媒体库": task.LibraryName, "冲突文件": strconv.Itoa(len(conflicts))}, Checkpoint: map[string]any{"conflict_count": len(conflicts)}}}
+		serverlog.OperationMediaTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Int("conflicts", len(conflicts)).Msg(serverlog.OperationMediaTransfer.Message("等待处理云端同名文件"))
+		return WorkerResult{Wait: &WaitForAction{ActionType: "transfer_conflict", Prompt: "目标媒体库存在同名文件，请选择处理方式", Options: cloudTransferConflictOptions(capabilities.Recycle), Preview: map[string]string{"媒体库": task.LibraryName, "冲突文件": strconv.Itoa(len(conflicts))}, Checkpoint: map[string]any{"conflict_count": len(conflicts)}}}
+	}
+	if policy == models.MediaLibraryConflictOverwrite && len(conflicts) > 0 && !capabilities.Recycle {
+		return w.cloudFailure(task, cloudTransferError("cloud_overwrite_capability_missing", false, nil))
 	}
 	if policy == models.MediaLibraryConflictRename && len(conflicts) > 0 {
 		if err := w.renameCloudConflictGroups(ctx, driver, targets, state, conflicts); err != nil {
@@ -226,24 +232,37 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 			return w.cloudFailure(task, err)
 		}
 	}
+	ctx = serverlog.WithBusinessFields(ctx, map[string]any{"source_name": sourceStorage.Name, "target_name": task.LibraryName, "source_connection_id": *sourceStorage.ConnectionID, "target_connection_id": *targetStorage.ConnectionID})
+	ctx = withCloudFileDisplays(ctx, targets)
+	previouslyComplete := map[string]bool{}
+	for key, saved := range state.Items {
+		previouslyComplete[key] = saved.Status == "completed" || saved.Status == "skipped"
+	}
+	w.transferEvent(ctx, task, "cloud.plan", "planning", "planned", fmt.Sprintf("已完成 %d 项云端命名计划；从 %s 整理到 %s，后续只在现有对账确认后记录完成", len(targets), serverlog.BusinessDisplayName(sourceStorage.Name), serverlog.BusinessDisplayName(task.LibraryName)), map[string]any{"total_count": len(targets), "conflict_count": len(conflicts), "conflict_decision": policy})
+	sampledUnchanged := 0
 	if batchMutations == nil && state.BatchIntent != nil {
 		if err := downgradeCloudBatchIntent(&state, targets, download.TransferMode); err != nil {
 			return w.cloudFailure(task, cloudTransferError("cloud_transfer_state_invalid", false, err))
 		}
 	}
+	// A conflict recycle can be the first file mutation, before any item or
+	// batch receipt exists. Clear the directory-only proof before that call.
+	state.DirectoryOnly = false
+	if err := w.persistCloudState(&task, state, models.TransferTaskStatusMoving, completedCloudItems(state), nil); err != nil {
+		return w.cloudFailure(task, cloudTransferError("transfer_state_persist_failed", true, err))
+	}
 	if batchMutations != nil && policy == models.MediaLibraryConflictOverwrite && len(conflicts) > 0 {
 		if err := recycleCloudConflictBatches(ctx, batchMutations, driver, download.TargetProviderRootID, conflicts); err != nil {
+			w.transferEvent(ctx, task, "cloud.conflict.recycle", "conflict", "uncertain", "覆盖策略的同名目标回收尚未全部核对通过；不将未确认项记为已删除", map[string]any{"conflict_count": len(conflicts), "conflict_decision": policy})
 			return w.cloudFailure(task, err)
 		}
+		w.transferEvent(ctx, task, "cloud.conflict.recycle", "conflict", "confirmed", "覆盖策略所涉同名目标已通过既有目录对账，确认不再占用计划位置，继续原文件整理流程", map[string]any{"conflict_count": len(conflicts), "conflict_decision": policy})
 		// Every exact conflict has been reconciled as absent. Clearing this private
 		// attempt-local projection prevents the singleton compatibility path from
 		// issuing a second recycle request.
 		conflicts = map[string]cloudpkg.Item{}
 	}
 
-	if err := w.persistCloudState(&task, state, models.TransferTaskStatusMoving, completedCloudItems(state), nil); err != nil {
-		return w.cloudFailure(task, cloudTransferError("transfer_state_persist_failed", true, err))
-	}
 	if batchMutations != nil && download.TransferMode == models.MediaLibraryTransferCopy {
 		if err := w.prestageCloudCopyBatches(ctx, batchMutations, driver, &task, &state, download, sourceStorage, targets, conflicts, applied, policy); err != nil {
 			return w.cloudFailure(task, err)
@@ -288,6 +307,9 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 				continue
 			}
 			if applied[key] {
+				if index < 20 && w.cloudFileEvent(ctx, task, key, "cloud.file.reused", "reconciliation", "reused", "现有对账已确认原目标，未重新移动或复制（有界样本）") {
+					sampledUnchanged++
+				}
 				itemState = cloudTransferItemState{SourceID: key, CurrentID: key, TargetParentID: state.Directories[pathpkg.Dir(target.Relative)], TargetName: pathpkg.Base(target.Relative), Status: "completed"}
 				if download.TransferMode == models.MediaLibraryTransferCopy {
 					itemState.CurrentID = ""
@@ -296,6 +318,9 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 			} else if conflict := conflicts[key]; conflict.ID != "" {
 				switch policy {
 				case models.MediaLibraryConflictSkip:
+					if index < 20 && w.cloudFileEvent(ctx, task, key, "cloud.file.skipped", "conflict", "skipped", "同名目标按策略保留，未移动或覆盖来源（有界样本）") {
+						sampledUnchanged++
+					}
 					state.Items[key] = cloudTransferItemState{SourceID: key, TargetParentID: conflict.ParentID, TargetName: conflict.Name, Status: "skipped"}
 				case models.MediaLibraryConflictOverwrite:
 					if conflict.IsDir {
@@ -311,6 +336,7 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 							return w.cloudFailure(task, err)
 						}
 					}
+					w.cloudFileEvent(ctx, task, key, "cloud.conflict.accepted", "conflict", "accepted", "覆盖策略的受控同名目标回收已返回可继续结果；本阶段不追加回收探测")
 					invalidateCloudDirectoryListings(ctx, conflict.ParentID)
 				default:
 					return w.cloudFailure(task, cloudTransferError("transfer_conflict_failed", false, nil))
@@ -408,6 +434,19 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 	if err := validateCloudTransferCompletion(ctx, driver, state, targets); err != nil {
 		return w.cloudFailure(task, err)
 	}
+	reusedFiles, skippedFiles := 0, 0
+	for _, target := range targets {
+		key := target.File.ProviderItemID
+		if state.Items[key].Status == "skipped" {
+			skippedFiles++
+		} else if state.Items[key].Status == "completed" && (previouslyComplete[key] || applied[key]) {
+			reusedFiles++
+		}
+		if state.Items[target.File.ProviderItemID].Status == "completed" && !previouslyComplete[target.File.ProviderItemID] && !applied[target.File.ProviderItemID] {
+			w.cloudFileEvent(ctx, task, target.File.ProviderItemID, "cloud.file.verified", "reconciliation", "confirmed", "现有最终对账已确认目标位置、名称与大小")
+		}
+	}
+	w.recordUnchangedFileSummary(ctx, task, "cloud.file.summary", len(targets), reusedFiles, skippedFiles, sampledUnchanged)
 
 	now := time.Now().UTC()
 	err = w.service.db.Transaction(func(tx *gorm.DB) error {
@@ -426,7 +465,7 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 		if err := SettleCatalogPhysicalWriteTx(tx, permit, &job); err != nil {
 			return err
 		}
-		return w.service.audit.Record(tx, &task.OwnerID, "transfer.complete", "transfer_task", task.ID, "success", map[string]any{"download_task_id": task.DownloadTaskID, "media_library_id": task.LibraryID, "mode": download.TransferMode, "files": len(targets), "provider": cloudpkg.ProviderPan115}, RequestContext{})
+		return w.service.audit.Record(tx, &task.OwnerID, "transfer.complete", "transfer_task", task.ID, "success", map[string]any{"download_task_id": task.DownloadTaskID, "media_library_id": task.LibraryID, "mode": download.TransferMode, "files": len(targets), "provider": connection.Provider}, RequestContext{})
 	})
 	if errors.Is(err, context.Canceled) {
 		return WorkerResult{}
@@ -437,11 +476,11 @@ func (w *TransferWorker) runCloudTransfer(ctx context.Context, runtime JobRuntim
 	task.Phase = models.TransferTaskStatusCompleted
 	result := w.finishCompletedTransfer(ctx, task)
 	timing := timings.Snapshot()
-	serverlog.OperationPan115CloudTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("transfer_mode", download.TransferMode).Int("files", len(targets)).
+	serverlog.OperationMediaTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("transfer_mode", download.TransferMode).Int("files", len(targets)).
 		Int64("duration_ms", time.Since(started).Milliseconds()).Int("provider_wait_calls", timing.ProviderWaitCalls).Int64("provider_wait_ms", timing.ProviderWait.Milliseconds()).
 		Int("provider_call_calls", timing.ProviderCallCalls).Int64("provider_call_ms", timing.ProviderCall.Milliseconds()).Int("target_list_calls", timing.TargetListCalls).
 		Int64("target_list_ms", timing.TargetList.Milliseconds()).Int("batch_mutation_calls", timing.BatchMutationCalls).Int64("batch_mutation_ms", timing.BatchMutation.Milliseconds()).
-		Int("db_checkpoint_calls", timing.DBCheckpointCalls).Int64("db_checkpoint_ms", timing.DBCheckpoint.Milliseconds()).Msg(serverlog.OperationPan115CloudTransfer.Message("完成"))
+		Int("db_checkpoint_calls", timing.DBCheckpointCalls).Int64("db_checkpoint_ms", timing.DBCheckpoint.Milliseconds()).Msg(serverlog.OperationMediaTransfer.Message("完成"))
 	return result
 }
 
@@ -1201,6 +1240,14 @@ func (w *TransferWorker) prestageCloudCopyBatches(ctx context.Context, mutations
 		if reconcileErr != nil {
 			return reconcileErr
 		}
+		batchOutcome := "confirmed"
+		if len(remaining) > 0 {
+			batchOutcome = "partial"
+			if len(remaining) == len(chunk) {
+				batchOutcome = "uncertain"
+			}
+		}
+		w.transferEvent(ctx, *task, "cloud.copy.batch", "copy", batchOutcome, "既有逐项内容核对已确认本批次受控中转副本数量；未确认数量另列，副本改名和最终放置仍单独执行", map[string]any{"total_count": len(chunk), "completed_count": len(chunk) - len(remaining), "uncertain_count": len(remaining)})
 		if len(remaining) > 0 {
 			state.BatchIntent.Items = remaining
 			if err := w.persistCloudStateTimed(ctx, task, *state, models.TransferTaskStatusMoving, completedCloudItems(*state), nil); err != nil {
@@ -1428,6 +1475,11 @@ func (w *TransferWorker) executeCloudMoveBatches(ctx context.Context, mutations 
 				ids = append(ids, item.SourceID)
 			}
 			callErr := executeCloudBatchMutation(ctx, func() error { return mutations.MoveMany(ctx, ids, parentID) })
+			ackOutcome := "accepted"
+			if callErr != nil {
+				ackOutcome = "uncertain"
+			}
+			w.transferEvent(ctx, *task, "cloud.move.batch", "move", ackOutcome, "云端批次移动调用已返回，接下来按原有逐项对账确认位置与名称；调用返回不代表全部移动完成", map[string]any{"total_count": len(chunk)})
 			invalidateCloudDirectoryListings(ctx, parentID)
 			remaining, reconcileErr := w.reconcileCloudMoveIntent(ctx, mutations, driver, task, state)
 			if reconcileErr != nil {
@@ -1588,14 +1640,17 @@ func (w *TransferWorker) reconcileCloudMoveIntent(ctx context.Context, mutations
 		if item.IsDir || item.ParentID != intent.TargetParentID || item.Size != expected.Size || (expected.SHA1 != "" && !strings.EqualFold(item.SHA1, expected.SHA1)) {
 			return nil, cloudTransferError("cloud_transfer_source_changed", false, errors.New("cloud move result identity changed"))
 		}
+		w.cloudFileEvent(ctx, *task, expected.SourceID, "cloud.move.position", "move", "confirmed", "现有目录对账已确认文件到达目标目录；最终命名仍需单独确认")
 		if item.Name != expected.TargetName {
 			if err := mutations.Rename(ctx, item.ID, expected.TargetName); err != nil {
 				verified, statErr := driver.Stat(ctx, item.ID)
 				if statErr != nil || verified.ID != expected.SourceID || verified.IsDir || verified.ParentID != intent.TargetParentID || verified.Name != expected.TargetName || verified.Size != expected.Size ||
 					(expected.SHA1 != "" && !strings.EqualFold(verified.SHA1, expected.SHA1)) {
+					w.cloudFileEvent(ctx, *task, expected.SourceID, "cloud.rename.partial", "rename", "partial", "移动位置已确认，但重命名未能确认；保留原任务与现有文件，按原恢复流程继续")
 					return nil, err
 				}
 			}
+			w.cloudFileEvent(ctx, *task, expected.SourceID, "cloud.rename.accepted", "rename", "accepted", "云端重命名调用已受理，最终名称仍由现有完成对账确认")
 			invalidateCloudDirectoryListings(ctx, intent.TargetParentID)
 		}
 		state.Items[expected.SourceID] = cloudTransferItemState{SourceID: expected.SourceID, CurrentID: expected.SourceID, TargetParentID: intent.TargetParentID, TargetName: expected.TargetName, Status: "completed"}
@@ -1605,9 +1660,11 @@ func (w *TransferWorker) reconcileCloudMoveIntent(ctx context.Context, mutations
 
 func (w *TransferWorker) executeCloudMove(ctx context.Context, mutations cloudpkg.MutationDriver, driver cloudpkg.Driver, task *models.TransferTask, state *cloudTransferState, source cloudpkg.Item, targetParentID, targetName string) error {
 	if source.ParentID != targetParentID {
+		w.cloudFileEvent(ctx, *task, source.ID, "cloud.move.start", "move", "started", "开始将受控来源文件移动到计划目标目录")
 		if err := mutations.Move(ctx, source.ID, targetParentID); err != nil {
 			current, statErr := driver.Stat(ctx, source.ID)
 			if statErr != nil || current.ParentID != targetParentID {
+				w.cloudFileEvent(ctx, *task, source.ID, "cloud.move.uncertain", "move", "uncertain", "云端移动未取得目标位置确认，不能判断移动已经完成")
 				return err
 			}
 		}
@@ -1615,7 +1672,11 @@ func (w *TransferWorker) executeCloudMove(ctx context.Context, mutations cloudpk
 	}
 	current, err := driver.Stat(ctx, source.ID)
 	if err != nil {
+		w.cloudFileEvent(ctx, *task, source.ID, "cloud.move.uncertain", "move", "uncertain", "移动调用后无法取得文件状态，结果待原流程核对")
 		return err
+	}
+	if current.ParentID == targetParentID {
+		w.cloudFileEvent(ctx, *task, source.ID, "cloud.move.position", "move", "confirmed", "现有文件核对已确认目标目录位置；目标名称单独处理")
 	}
 	if current.Name != targetName {
 		if err := w.persistCloudState(task, *state, models.TransferTaskStatusRenaming, completedCloudItems(*state), nil); err != nil {
@@ -1624,9 +1685,15 @@ func (w *TransferWorker) executeCloudMove(ctx context.Context, mutations cloudpk
 		if err := mutations.Rename(ctx, source.ID, targetName); err != nil {
 			verified, statErr := driver.Stat(ctx, source.ID)
 			if statErr != nil || verified.Name != targetName {
+				outcome, message := "uncertain", "移动及命名结果仍待核对，未将本文件记为成功"
+				if current.ParentID == targetParentID {
+					outcome, message = "partial", "已确认移动目录阶段，但重命名未能确认；未将本文件记为完整成功"
+				}
+				w.cloudFileEvent(ctx, *task, source.ID, "cloud.rename.partial", "rename", outcome, message)
 				return err
 			}
 		}
+		w.cloudFileEvent(ctx, *task, source.ID, "cloud.rename.accepted", "rename", "accepted", "云端重命名调用已受理，等待现有最终位置与名称对账")
 		invalidateCloudDirectoryListings(ctx, targetParentID)
 		if err := w.persistCloudState(task, *state, models.TransferTaskStatusMoving, completedCloudItems(*state), nil); err != nil {
 			return cloudTransferError("transfer_state_persist_failed", true, err)
@@ -1709,6 +1776,7 @@ func (w *TransferWorker) executeCloudCopy(ctx context.Context, mutations cloudpk
 			}
 		}
 		copyID = candidate.ID
+		w.cloudFileEvent(ctx, *task, source.ID, "cloud.copy.materialized", "copy", "confirmed", "已有内容核对确认一份云端副本；副本仍在受控中转阶段，尚未确认最终目标位置")
 		itemState = cloudTransferItemState{SourceID: source.ID, CurrentID: copyID, TargetParentID: targetParentID, TargetName: targetName, Status: "copied"}
 		state.Items[source.ID] = itemState
 		if err := w.persistCloudState(task, *state, models.TransferTaskStatusMoving, completedCloudItems(*state), nil); err != nil {
@@ -1726,9 +1794,11 @@ func (w *TransferWorker) executeCloudCopy(ctx context.Context, mutations cloudpk
 		if err := mutations.Rename(ctx, copyID, targetName); err != nil {
 			verified, statErr := driver.Stat(ctx, copyID)
 			if statErr != nil || verified.Name != targetName {
+				w.cloudFileEvent(ctx, *task, source.ID, "cloud.copy.rename_partial", "rename", "partial", "复制副本已确认，但副本重命名未确认；来源及已有副本保留")
 				return err
 			}
 		}
+		w.cloudFileEvent(ctx, *task, source.ID, "cloud.copy.rename_accepted", "rename", "accepted", "云端副本重命名调用已受理，最终目标放置仍待核对")
 		invalidateCloudDirectoryListings(ctx, current.ParentID)
 		if err := w.persistCloudState(task, *state, models.TransferTaskStatusMoving, completedCloudItems(*state), nil); err != nil {
 			return cloudTransferError("transfer_state_persist_failed", true, err)
@@ -1742,6 +1812,7 @@ func (w *TransferWorker) executeCloudCopy(ctx context.Context, mutations cloudpk
 		if err := mutations.Move(ctx, copyID, targetParentID); err != nil {
 			verified, statErr := driver.Stat(ctx, copyID)
 			if statErr != nil || verified.ParentID != targetParentID {
+				w.cloudFileEvent(ctx, *task, source.ID, "cloud.copy.place_uncertain", "move", "uncertain", "副本最终放置结果未能确认，按原任务核对，不重复推断成功")
 				return err
 			}
 		}
@@ -1785,33 +1856,60 @@ func taskJobCheckpoint(db *gorm.DB, jobID string) string {
 	return job.CheckpointJSON
 }
 
-func (w *TransferWorker) cloudFailure(task models.TransferTask, err error) WorkerResult {
+func (w *TransferWorker) cloudFailure(task models.TransferTask, err error, uploadContexts ...context.Context) WorkerResult {
+	var uploadContext context.Context
+	if len(uploadContexts) > 0 {
+		uploadContext = uploadContexts[0]
+	}
 	if activeErr := ensureDownloadPipelineActive(w.service.db, task.DownloadTaskID); errors.Is(activeErr, context.Canceled) {
 		return WorkerResult{}
 	}
-	code, retryable := cloudpkg.ErrorInfo(err)
+	// ErrorInfo defaults untyped errors to a 115 outage. This worker also
+	// receives errors from local checkpoints and connection setup.
+	code, retryable := "cloud_transfer_failed", true
 	var failure *cloudTransferFailure
+	var provider *cloudpkg.ProviderError
 	if errors.As(err, &failure) {
 		code, retryable = failure.code, failure.retryable
+	} else if errors.As(err, &provider) {
+		code, retryable = provider.Code, provider.Retryable
 	}
 	code = safeLabel(code, 96)
-	message := "115 云端整理失败"
+	message := cloudTransferFailureMessage(code)
 	if retryable {
-		phase := task.Phase
+		updates := map[string]any{"last_error_code": code, "updated_at": time.Now().UTC()}
 		if code == cloudpkg.CodeRateLimited {
-			phase = models.TransferTaskStatusRiskBackoff
-			message = "115 触发接口风控，云端整理将自动重试"
-		} else {
-			message = "115 暂时不可用，云端整理将自动重试"
+			updates["phase"] = models.TransferTaskStatusRiskBackoff
 		}
-		_ = w.service.db.Model(&task).Updates(map[string]any{"phase": phase, "last_error_code": code, "updated_at": time.Now().UTC()}).Error
+		_ = fenceRemoteUploadClaim(w.service.db.Model(&task), uploadContext).Updates(updates).Error
 		next := time.Now().UTC().Add(15 * time.Second)
-		serverlog.OperationPan115CloudTransfer.Event(w.service.log.Warn()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("error_code", code).Time("retry_at", next).Msg(serverlog.OperationPan115CloudTransfer.Message("暂时失败，已安排自动重试"))
+		serverlog.OperationMediaTransfer.Event(w.service.log.Warn()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("phase", task.Phase).Str("error_code", code).Msg(serverlog.OperationMediaTransfer.Message(message))
 		return WorkerResult{RetryAt: &next, ErrorCode: code, ErrorMessage: message}
 	}
-	_ = w.service.db.Model(&task).Updates(map[string]any{"phase": models.TransferTaskStatusFailed, "last_error_code": code, "updated_at": time.Now().UTC()}).Error
-	serverlog.OperationPan115CloudTransfer.Event(w.service.log.Error()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("error_code", code).Msg(serverlog.OperationPan115CloudTransfer.Message("失败"))
+	_ = fenceRemoteUploadClaim(w.service.db.Model(&task), uploadContext).Updates(map[string]any{"phase": models.TransferTaskStatusFailed, "last_error_code": code, "updated_at": time.Now().UTC()}).Error
+	serverlog.OperationMediaTransfer.Event(w.service.log.Error()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("error_code", code).Msg(serverlog.OperationMediaTransfer.Message("失败"))
 	return WorkerResult{ErrorCode: code, ErrorMessage: message}
+}
+
+func cloudTransferFailureMessage(code string) string {
+	switch code {
+	case "transfer_state_persist_failed", "node_transfer_checkpoint_persist_failed":
+		return "Server 未能保存整理进度"
+	case "transfer_write_admission_failed":
+		return "Server 未能取得媒体库写入许可"
+	case "cross_source_staging_unavailable", "cross_source_staging_write_failed", "cross_source_staging_finalize_failed", "node_staging_unavailable", "node_staging_write_failed", "node_staging_finalize_failed":
+		return "整理暂存文件准备失败"
+	case cloudpkg.CodeRateLimited, quark.CodeLimited:
+		return "网盘触发接口限流"
+	case cloudpkg.CodeUnavailable, quark.CodeUnavailable:
+		return "网盘暂时不可用"
+	case cloudpkg.CodeMutationUnknown:
+		return "原网盘操作结果尚未确认"
+	case cloudpkg.CodeResponseInvalid, quark.CodeInvalid:
+		return "网盘返回的整理结果无效"
+	default:
+		return "云端整理失败"
+	}
 }
 
 func validateCloudTargetItem(target transferTargetItem) error {

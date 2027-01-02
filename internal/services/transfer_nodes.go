@@ -78,6 +78,9 @@ func (s *TransferNodeService) sealDownloaderGrant(ctx context.Context, node mode
 }
 
 func (s *TransferNodeService) sealStorageGrant(ctx context.Context, node models.TransferNode, storage models.Storage, taskID, operationKey string, actions []string) (nodeprotocol.CredentialGrantEnvelope, error) {
+	if storage.Type == models.StorageTypeQuark {
+		return s.sealQuarkStorageGrant(ctx, node, storage, taskID, operationKey, actions)
+	}
 	if storage.Type != models.StorageTypePan115 || storage.ConnectionID == nil || storage.ID == 0 || strings.TrimSpace(taskID) == "" || strings.TrimSpace(operationKey) == "" {
 		return nodeprotocol.CredentialGrantEnvelope{}, appError(CodeTransferRouteUnsupported, "目标存储不支持节点直传", nil)
 	}
@@ -101,7 +104,7 @@ func (s *TransferNodeService) sealStorageGrant(ctx context.Context, node models.
 	resourceID := strconv.FormatUint(uint64(storage.ID), 10)
 	grantID := uuid.NewString()
 	var existing models.NodeCredentialGrant
-	lookup := s.db.WithContext(ctx).Where("node_id = ? AND task_id = ? AND operation_key = ? AND storage_id = ? AND credential_revision = ? AND revoked_at IS NULL AND expires_at > ?", node.ID, taskID, operationKey, storage.ID, connection.Revision, now.Add(time.Minute)).Order("expires_at DESC").First(&existing).Error
+	lookup := s.db.WithContext(ctx).Where("node_id = ? AND task_id = ? AND operation_key = ? AND storage_id = ? AND credential_revision = ? AND revoked_at IS NULL AND expires_at > ?", node.ID, taskID, operationKey, storage.ID, connection.Revision, now.Add(3*time.Minute)).Order("expires_at DESC").First(&existing).Error
 	if lookup == nil {
 		grantID = existing.ID
 	} else if !errors.Is(lookup, gorm.ErrRecordNotFound) {

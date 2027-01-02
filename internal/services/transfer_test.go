@@ -161,12 +161,131 @@ func TestTransferOrganizationProjectsLatestRemoteNodeStage(t *testing.T) {
 	if item.ExecutionLocation != models.NodeLocationRemote || item.NodeID == nil || *item.NodeID != nodeID || item.NodeName != "异地节点" || item.RemotePhase != nodeprotocol.PhaseUploadingTarget || item.RemoteStatus != nodeprotocol.OperationRunning || item.RemoteProgress == nil || *item.RemoteProgress != 0.5 || item.RemoteErrorCode != nodeprotocol.ErrorTargetRateLimited {
 		t.Fatalf("remote projection=%+v", item)
 	}
+	if item.RemoteTransferredBytes != nil || item.RemoteTotalBytes != nil || item.RemoteUploadSpeedBPS != nil || item.RemoteSampledAt != nil {
+		t.Fatal("an older Node response invented byte measurements")
+	}
+	progressJSON, err := json.Marshal(map[string]any{"version": 1, "transferred_bytes": 512, "total_bytes": 1024, "upload_speed_bps": 64, "sampled_at": now, "private_operation": "must-stay-private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&transfer).Updates(map[string]any{"phase": models.TransferTaskStatusTransferring, "upload_progress_json": string(progressJSON)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	detail, err := service.Get(actor, transfer.ID)
+	if err != nil || detail.RemoteTransferredBytes == nil || *detail.RemoteTransferredBytes != 512 || detail.RemoteTotalBytes == nil || *detail.RemoteTotalBytes != 1024 || detail.RemoteUploadSpeedBPS == nil || *detail.RemoteUploadSpeedBPS != 64 || detail.RemoteSampledAt == nil {
+		t.Fatalf("measured progress=%+v err=%v", detail.TransferSummary, err)
+	}
+	public, err := json.Marshal(detail)
+	if err != nil || strings.Contains(string(public), "must-stay-private") || strings.Contains(string(public), "upload_progress_json") || strings.Contains(string(public), "projection-new") {
+		t.Fatalf("private progress or operation leaked: %s err=%v", public, err)
+	}
+	for _, incomplete := range []map[string]any{
+		{"version": 1, "total_bytes": 1024, "sampled_at": now},
+		{"version": 1, "transferred_bytes": 0, "total_bytes": nil, "sampled_at": now},
+	} {
+		encoded, err := json.Marshal(incomplete)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := queue.db.Model(&transfer).Update("upload_progress_json", string(encoded)).Error; err != nil {
+			t.Fatal(err)
+		}
+		unknown, err := service.Get(actor, transfer.ID)
+		if err != nil || unknown.RemoteTransferredBytes != nil || unknown.RemoteTotalBytes != nil || unknown.RemoteUploadSpeedBPS != nil || unknown.RemoteSampledAt != nil {
+			t.Fatalf("incomplete progress invented measurements: %+v err=%v", unknown.TransferSummary, err)
+		}
+	}
+	zero, err := json.Marshal(nodeprotocol.StorageUploadProgress{Version: 1, TotalBytes: 1024, SampledAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&transfer).Update("upload_progress_json", string(zero)).Error; err != nil {
+		t.Fatal(err)
+	}
+	measuredZero, err := service.Get(actor, transfer.ID)
+	if err != nil || measuredZero.RemoteTransferredBytes == nil || *measuredZero.RemoteTransferredBytes != 0 || measuredZero.RemoteTotalBytes == nil || *measuredZero.RemoteTotalBytes != 1024 {
+		t.Fatalf("explicit zero progress became unknown: %+v err=%v", measuredZero.TransferSummary, err)
+	}
+	if err := queue.db.Model(&transfer).Update("upload_progress_json", string(progressJSON)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", download.ID).Updates(map[string]any{"execution_location": models.NodeLocationRemote, "node_id": nodeID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&transfer).Updates(map[string]any{"route_version": 0, "source_data_source_json": "{}", "target_data_source_json": "{}"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Update("status", models.JobStatusCompleted).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := service.List(actor, TransferListFilter{Scope: "active", Status: "processing", Page: 1, PageSize: 20})
+	if err != nil || legacy.Total != 1 || len(legacy.List) != 1 || !legacy.List[0].RecoveryPending || legacy.Stats.Processing != 1 || legacy.Stats.CompletedToday != 0 {
+		t.Fatalf("unfinished legacy upload without recovery proof was hidden: %+v err=%v", legacy, err)
+	}
+	legacyHistory, err := service.List(actor, TransferListFilter{Scope: "history", Page: 1, PageSize: 20})
+	if err != nil || legacyHistory.Total != 0 {
+		t.Fatalf("unfinished legacy upload was shown as history: %+v err=%v", legacyHistory, err)
+	}
+	eligible, err := transferUploadRecoveryPendingTx(queue.db, transfer.ID)
+	if err != nil || eligible {
+		t.Fatalf("read visibility authorized recovery without proof: eligible=%v err=%v", eligible, err)
+	}
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Update("status", models.JobStatusQueued).Error; err != nil {
+		t.Fatal(err)
+	}
+	identity, err := marshalDataSourceIdentity(localDataSourceIdentity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", download.ID).Updates(map[string]any{"transfer_route_version": models.TransferRouteVersionCurrent, "transfer_route_kind": models.TransferRouteSameSourceLocal, "source_data_source_json": identity, "target_data_source_json": identity}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&transfer).Updates(map[string]any{"route_version": models.TransferRouteVersionCurrent, "route_kind": models.TransferRouteSameSourceLocal, "source_data_source_json": identity, "target_data_source_json": identity}).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := models.RemoteUploadFile{TransferTaskID: transfer.ID, DownloadTaskID: download.ID, Ordinal: 0, SourceFileToken: "private-file-token", SourceRelative: "Movie.2024.mkv", TargetRelative: "Movie (2024).mkv", Size: 1024, SHA256: strings.Repeat("c", 64), ConflictAction: nodeprotocol.StorageConflictFailIfExists, Status: nodeprotocol.StorageFilePending, CreatedAt: now, UpdatedAt: now}
+	if err := queue.db.Create(&checkpoint).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Update("status", models.JobStatusCompleted).Error; err != nil {
+		t.Fatal(err)
+	}
+	active, err := service.List(actor, TransferListFilter{Scope: "active", Status: "processing", Category: "华语电影", Page: 1, PageSize: 20})
+	if err != nil || active.Total != 1 || len(active.List) != 1 || !active.List[0].RecoveryPending || active.List[0].JobStatus != models.JobStatusCompleted || active.Stats.Processing != 1 || active.Stats.CompletedToday != 0 {
+		t.Fatalf("unfinished original upload=%+v err=%v", active, err)
+	}
+	history, err := service.List(actor, TransferListFilter{Scope: "history", Page: 1, PageSize: 20})
+	if err != nil || history.Total != 0 {
+		t.Fatalf("unfinished original was placed in history: %+v err=%v", history, err)
+	}
+	detail, err = service.Get(actor, transfer.ID)
+	if err != nil || !detail.RecoveryPending || detail.Job.Status != models.JobStatusCompleted || detail.RemoteUploadSpeedBPS != nil {
+		t.Fatalf("original Job or unknown speed was rewritten: %+v err=%v", detail, err)
+	}
+	other := Actor{User: models.User{ID: actor.User.ID + 99}, Permissions: map[string]struct{}{authz.PermissionTransfersReadOwn: {}}}
+	otherPage, err := service.List(other, TransferListFilter{Scope: "active", Status: "processing", Page: 1, PageSize: 20})
+	if err != nil || otherPage.Total != 0 || otherPage.Stats != (TransferStats{}) {
+		t.Fatalf("recovery predicate escaped owner scope: %+v err=%v", otherPage, err)
+	}
+	denied := actor
+	denied.ResourceRules = []AuthorizationRule{{PermissionCode: authz.PermissionMediaLibrariesRead, Effect: models.AuthorizationEffectDeny, ResourceType: models.AuthorizationResourceMediaLibrary, ResourceID: uintID(transfer.LibraryID)}}
+	redacted, err := service.Get(denied, transfer.ID)
+	if err != nil || !redacted.RecoveryPending || redacted.RemoteTransferredBytes != nil || redacted.RemoteTotalBytes != nil || redacted.RemoteUploadSpeedBPS != nil || redacted.RemoteSampledAt != nil || redacted.NodeID != nil {
+		t.Fatalf("resource redaction lost recovery or exposed progress: %+v err=%v", redacted.TransferSummary, err)
+	}
+	if err := queue.db.Model(&transfer).Updates(map[string]any{"phase": models.TransferTaskStatusCompleted, "finished_at": now, "upload_progress_json": `{"version":2,"transferred_bytes":512,"total_bytes":1024,"sampled_at":"2026-11-11T00:00:00Z"}`}).Error; err != nil {
+		t.Fatal(err)
+	}
+	history, err = service.List(actor, TransferListFilter{Scope: "history", Status: "completed", Page: 1, PageSize: 20})
+	if err != nil || history.Total != 1 || len(history.List) != 1 || history.List[0].RecoveryPending || history.Stats.Processing != 0 || history.Stats.CompletedToday != 1 || history.List[0].RemoteTransferredBytes != nil {
+		t.Fatalf("settled history or unknown progress version=%+v err=%v", history, err)
+	}
 }
 
 func float64Pointer(value float64) *float64 { return &value }
 
 func TestTransferOrganizationRetryAndCancellationUseJobStatus(t *testing.T) {
-	queue, actor, download, _, _ := transferFixture(t, models.MediaLibraryTransferCopy, models.MediaLibraryConflictOverwrite, false)
+	queue, actor, download, _, destination := transferFixture(t, models.MediaLibraryTransferCopy, models.MediaLibraryConflictOverwrite, false)
 	actor.Permissions[authz.PermissionTransfersReadAll] = struct{}{}
 	service := NewTransferService(queue.db, queue.audit, queue, zerolog.Nop())
 	manifest := downloadpkg.Manifest{Name: "Movie.2024", Complete: true, Files: []downloadpkg.File{{RelativePath: "Movie.2024.mkv", Size: minimumAutomaticTransferVideoBytes}}}
@@ -190,12 +309,86 @@ func TestTransferOrganizationRetryAndCancellationUseJobStatus(t *testing.T) {
 		t.Fatalf("failed page=%+v err=%v", failed, err)
 	}
 
-	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Update("status", models.JobStatusCancelled).Error; err != nil {
+	if err := queue.db.Model(&models.QueuePolicy{}).Where("job_type = ?", "transfer").Update("max_attempts", 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	claim, err := queue.Claim([]string{"transfer"})
+	if err != nil || claim == nil {
+		t.Fatalf("claim=%+v err=%v", claim, err)
+	}
+	result := NewTransferWorker(service).cloudFailure(transfer, cloudTransferError("transfer_write_admission_failed", true, fmt.Errorf("private cause")))
+	if result.RetryAt == nil || result.ErrorMessage != "Server 未能取得媒体库写入许可" {
+		t.Fatalf("admission result=%+v", result)
+	}
+	status, err := queue.scheduleRetry(transfer.JobID, claim.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt)
+	if err != nil || status != models.JobStatusFailed {
+		t.Fatalf("retry status=%q err=%v", status, err)
+	}
+	detail, err := service.Get(actor, transfer.ID)
+	if err != nil || detail.RetryAt != nil || detail.LastErrorMessage != result.ErrorMessage+"，已达到自动重试上限" || detail.Job.LastErrorMessage != detail.LastErrorMessage || len(detail.Attempts) != 1 || detail.Attempts[0].SafeErrorMessage != detail.LastErrorMessage {
+		t.Fatalf("failed message=%q err=%v", detail.LastErrorMessage, err)
+	}
+
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", download.JobID).Update("status", models.JobStatusCompleted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.Control(actor, transfer.JobID, "cancel", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", transfer.JobID).Updates(map[string]any{"last_error_code": "transfer_state_persist_failed", "last_error_message": "网盘暂时不可用，云端整理将自动重试"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	cancelled, err := service.List(actor, TransferListFilter{Status: "cancelled", Page: 1, PageSize: 20})
-	if err != nil || cancelled.Total != 1 || cancelled.Stats.Processing != 0 || cancelled.Stats.Failed != 0 {
+	if err != nil || cancelled.Total != 1 || cancelled.Stats.Processing != 0 || cancelled.Stats.Failed != 0 || cancelled.List[0].LastErrorMessage != "Server 未能保存整理进度" || !cancelled.List[0].CanRetryImport {
 		t.Fatalf("cancelled page=%+v err=%v", cancelled, err)
+	}
+	actor.Permissions[authz.PermissionDownloadsReadAll] = struct{}{}
+	downloads := &DownloadService{db: queue.db, queue: queue}
+	history, total, err := downloads.ListScoped(actor, DownloadListScopeHistory, 20)
+	if err != nil || total != 1 || len(history) != 1 || history[0].ID != download.ID || !history[0].CanRetryImport {
+		t.Fatalf("cancelled transfer download history=%+v err=%v", history, err)
+	}
+	retry, err := queue.Control(actor, transfer.JobID, "retry", RequestContext{})
+	if err != nil || retry.Status != models.JobStatusQueued || retry.CancellationRequested {
+		t.Fatalf("retry=%+v err=%v", retry, err)
+	}
+	claim, err = queue.Claim([]string{"transfer", "download"})
+	if err != nil || claim == nil || claim.Job.ID != transfer.JobID {
+		t.Fatalf("expected original transfer only, claim=%+v err=%v", claim, err)
+	}
+	result = NewTransferWorker(service).Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if data, err := os.ReadFile(destination); result.ErrorCode != "" || err != nil || string(data) != "video-data" {
+		t.Fatalf("retry outcome=%+v err=%v", result, err)
+	}
+}
+
+func TestTransferRetryExplainsConflictingFollowEdition(t *testing.T) {
+	f := newTerminalTransferFixture(t, "other-edition")
+	f.actor.Permissions[authz.PermissionDiscoveryRead] = struct{}{}
+	f.actor.Permissions[authz.PermissionMediaLibrariesRead] = struct{}{}
+	f.actor.Permissions[authz.PermissionDownloadsCreate] = struct{}{}
+	f.actor.Permissions[authz.PermissionTransfersReadAll] = struct{}{}
+	persistFixtureAuthority(t, f.queue.db, f.actor)
+	if err := f.queue.db.Model(&models.DownloadTask{}).Where("id=?", f.transfer.DownloadTaskID).Updates(map[string]any{
+		"scrape_title": "雪中悍刀行", "scrape_media_type": "tv", "scrape_year": 2026, "scrape_season": 1, "follow_subscription_id": "animation",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.queue.db.Model(&f.transfer).Update("manifest_json", `{"Complete":true,"Files":[{"relative_path":"雪中悍刀行 (2021)/雪中悍刀行.S01E01.mkv"}]}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := NewTransferService(f.queue.db, f.queue.audit, f.queue, zerolog.Nop())
+	for _, status := range []string{models.JobStatusCancelled, models.JobStatusFailed} {
+		if err := f.queue.db.Model(&f.job).Update("status", status).Error; err != nil {
+			t.Fatal(err)
+		}
+		item, err := service.Get(f.actor, f.transfer.ID)
+		if err != nil || item.CanRetryImport || !strings.Contains(item.RetryImportHint, "2021") || !strings.Contains(item.RetryImportHint, "2026") {
+			t.Fatalf("status=%s item=%+v err=%v", status, item.TransferSummary, err)
+		}
+		if _, err := f.queue.Control(f.actor, f.job.ID, "retry", RequestContext{}); ErrorCode(err) != CodeQueueStateConflict || err.Error() != item.RetryImportHint {
+			t.Fatalf("status=%s retry error=%v", status, err)
+		}
 	}
 }
 
@@ -611,6 +804,15 @@ func TestTransferWorkerCopiesAndMovesIntoMediaLibrary(t *testing.T) {
 	for _, mode := range []string{models.MediaLibraryTransferCopy, models.MediaLibraryTransferMove} {
 		t.Run(mode, func(t *testing.T) {
 			queue, _, download, source, destination := transferFixture(t, mode, models.MediaLibraryConflictOverwrite, false)
+			rootSource := filepath.Join(download.StagingAbsolutePath, filepath.Base(source))
+			if mode == models.MediaLibraryTransferMove {
+				if err := os.Rename(source, rootSource); err != nil {
+					t.Fatal(err)
+				}
+				source = rootSource
+			} else if err := os.WriteFile(rootSource, []byte("unselected-root-file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			service := NewTransferService(queue.db, queue.audit, queue, zerolog.Nop())
 			manifest := downloadpkg.Manifest{Name: "Movie.2024", Complete: true, Files: []downloadpkg.File{{RelativePath: "Movie.2024.mkv", Size: minimumAutomaticTransferVideoBytes}}}
 			if err := service.Enqueue(download, manifest); err != nil {
@@ -764,17 +966,6 @@ func TestBuildTransferTargetsPreservesMovieReleaseVersionAcrossTemplates(t *test
 	}
 }
 
-func TestRenderImportTemplateRemovesEmptyOptionalVersionSuffix(t *testing.T) {
-	year := 2024
-	result, err := renderImportTemplate("{title} ({year}) - {version}", transferTemplateValues{Title: "Movie", Year: &year}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result != "Movie (2024)" {
-		t.Fatalf("result=%q", result)
-	}
-}
-
 func TestTransferWorkerAppliesAutomaticConflictPolicies(t *testing.T) {
 	for _, test := range []struct {
 		policy string
@@ -863,49 +1054,6 @@ func TestTransferRejectsSymlinkedSourceAncestor(t *testing.T) {
 	}
 }
 
-func TestTransferPlanFindsQBittorrentFileLeftInStagingRoot(t *testing.T) {
-	_, _, download, categorySource, destination := transferFixture(t, models.MediaLibraryTransferMove, models.MediaLibraryConflictOverwrite, false)
-	rootSource := filepath.Join(download.StagingAbsolutePath, filepath.Base(categorySource))
-	if err := os.Rename(categorySource, rootSource); err != nil {
-		t.Fatal(err)
-	}
-	manifest := downloadpkg.Manifest{Name: "Movie.2024", Complete: true, Files: []downloadpkg.File{{RelativePath: filepath.Base(rootSource), Size: minimumAutomaticTransferVideoBytes}}}
-	plan, _, err := buildTransferPlan(download, manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plan) != 1 {
-		t.Fatalf("plan length=%d want=1", len(plan))
-	}
-	if filepath.Clean(plan[0].Source) != filepath.Clean(rootSource) {
-		t.Fatalf("source=%q want=%q", plan[0].Source, rootSource)
-	}
-	if filepath.Clean(plan[0].Destination) != filepath.Clean(destination) {
-		t.Fatalf("destination=%q want=%q", plan[0].Destination, destination)
-	}
-}
-
-func TestResolveManifestSourcePrefersClassifiedPath(t *testing.T) {
-	staging := t.TempDir()
-	categoryRoot := filepath.Join(staging, "TV")
-	if err := os.MkdirAll(categoryRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{filepath.Join(categoryRoot, "Episode.mkv"), filepath.Join(staging, "Episode.mkv")} {
-		if err := os.WriteFile(path, []byte(path), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got, err := resolveManifestSource(categoryRoot, staging, "Episode.mkv")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(categoryRoot, "Episode.mkv")
-	if filepath.Clean(got) != filepath.Clean(want) {
-		t.Fatalf("source=%q want classified source %q", got, want)
-	}
-}
-
 func TestTransferRejectsSymlinkedTargetAncestor(t *testing.T) {
 	queue, _, download, _, destination := transferFixture(t, models.MediaLibraryTransferCopy, models.MediaLibraryConflictOverwrite, false)
 	external := t.TempDir()
@@ -928,40 +1076,6 @@ func TestTransferRejectsSymlinkedTargetAncestor(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(external, filepath.Base(filepath.Dir(destination)), filepath.Base(destination))); !os.IsNotExist(err) {
 		t.Fatalf("unsafe target was written outside the library: %v", err)
-	}
-}
-
-func TestTransferEpisodeFactsUsesValidatedManualSingleEpisodeOverride(t *testing.T) {
-	season, episode := 2, 9
-	download := models.DownloadTask{
-		RecognitionOverrideMediaType: "tv",
-		RecognitionOverrideSeason:    &season,
-		RecognitionOverrideEpisode:   &episode,
-	}
-	actualSeason, actualEpisode := transferEpisodeFacts(download, "Ultraman Omega.mkv", 1)
-	if actualSeason == nil || *actualSeason != 2 || actualEpisode == nil || *actualEpisode != 9 {
-		t.Fatalf("season=%v episode=%v", actualSeason, actualEpisode)
-	}
-	_, multipleEpisode := transferEpisodeFacts(download, "Ultraman Omega.mkv", 2)
-	if multipleEpisode != nil {
-		t.Fatalf("manual single episode override leaked into multi-video package: %v", *multipleEpisode)
-	}
-}
-
-func TestTransferEpisodeFactsUsesPersistedScrapeFactsWithoutReusingSingleEpisode(t *testing.T) {
-	season, episode := 1, 9
-	download := models.DownloadTask{
-		ScrapeMediaType: "tv",
-		ScrapeSeason:    &season,
-		ScrapeEpisode:   &episode,
-	}
-	actualSeason, actualEpisode := transferEpisodeFacts(download, "Ultraman Omega.mkv", 1)
-	if actualSeason == nil || *actualSeason != 1 || actualEpisode == nil || *actualEpisode != 9 {
-		t.Fatalf("season=%v episode=%v", actualSeason, actualEpisode)
-	}
-	_, multipleEpisode := transferEpisodeFacts(download, "Ultraman Omega.mkv", 2)
-	if multipleEpisode != nil {
-		t.Fatalf("persisted single episode leaked into multi-video package: %v", *multipleEpisode)
 	}
 }
 

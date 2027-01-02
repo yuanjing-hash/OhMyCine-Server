@@ -102,7 +102,7 @@ describe('authoritative diagnosis review lifecycle', () => {
     await vi.advanceTimersByTimeAsync(12000); await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(mocks.api.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false)
-    await button(wrapper, '查看诊断与处理入口').trigger('click'); await flushPromises()
+    await button(wrapper, '查看目录诊断').trigger('click'); await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
     expect(mocks.api.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false)
     await button(wrapper, '重新检查').trigger('click'); await flushPromises()
@@ -325,6 +325,12 @@ describe('diagnosis dialog', () => {
 	const action = button(wrapper, '预览').element.closest('.semantic-success')
     expect(action?.textContent).toContain('生成冻结预览失败：连接超时')
     expect(action?.textContent).toContain('没有移动任何文件')
+    mocks.api.mockImplementation((path, ...args) => path.endsWith('/selection-preview') ? Promise.reject(new APIError(409, 'CONFLICT', '处理工作区已变化')) : base(path, ...args))
+    mocks.api.mockClear()
+    await button(wrapper, '预览').trigger('click'); await flushPromises()
+    expect(action?.textContent).toContain('处理工作区已变化')
+    expect(mocks.api.mock.calls.some(([path]) => path.endsWith('/structure'))).toBe(true)
+    expect(mocks.api.mock.calls.some(([path]) => path.endsWith('/structure/diagnose'))).toBe(false)
   })
   it('persists one review choice, shows it in handled, and restores it to pending after undo', async () => {
     const base = mocks.api.getMockImplementation()!

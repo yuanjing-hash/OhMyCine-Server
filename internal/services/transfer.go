@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,7 +23,6 @@ import (
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/mediarecognition"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/plugins/contract"
-	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/releaseversion"
 	"gorm.io/gorm"
@@ -111,6 +111,14 @@ func (s *TransferService) Delete(actor Actor, id string, request RequestContext)
 		if !isDeletableTransferJobStatus(job.Status) {
 			return appError(CodeQueueStateConflict, "仅失败、已取消或已完成的媒体整理记录可以删除", nil)
 		}
+		if pending, err := transferUploadUnsettledTx(tx, task.ID); err != nil {
+			return err
+		} else if pending {
+			return appError(CodeQueueStateConflict, "原上传仍待核对，请先完成或取消原操作", nil)
+		}
+		if err := assertCatalogJobDomainSettledTx(tx, job.ID); err != nil {
+			return err
+		}
 		if err := s.audit.Record(tx, &actor.User.ID, "transfer.delete", "transfer_task", task.ID, "success", map[string]any{
 			"job_status": job.Status,
 			"phase":      task.Phase,
@@ -152,6 +160,15 @@ func (s *TransferService) Enqueue(download models.DownloadTask, manifest downloa
 }
 
 func (s *TransferService) EnqueuePackage(download models.DownloadTask, manifest, sourceManifest downloadpkg.Manifest) error {
+	if download.BTSelectionGroupID != "" {
+		var group models.BTSelectionGroup
+		if err := s.db.First(&group, "id = ?", download.BTSelectionGroupID).Error; err != nil {
+			return err
+		}
+		if group.CleanupState != "" {
+			return downloadpkg.Error("downloader_selection_group_cleanup_pending", true, nil)
+		}
+	}
 	if download.TargetLibraryID == nil || download.TargetStorageID == nil {
 		return nil
 	}
@@ -183,8 +200,8 @@ func (s *TransferService) EnqueuePackage(download models.DownloadTask, manifest,
 	record := models.TransferTask{ID: id, OwnerID: download.OwnerID, DownloadTaskID: download.ID, ExecutionLocation: normalizeExecutionLocation(download.ExecutionLocation), NodeID: download.NodeID, NodeName: download.NodeName, LibraryID: *download.TargetLibraryID, LibraryName: download.TargetLibraryName, ManifestJSON: string(raw), SourceManifestJSON: string(sourceRaw), SourceDataSourceJSON: download.SourceDataSourceJSON, TargetDataSourceJSON: download.TargetDataSourceJSON, RouteKind: download.TransferRouteKind, RouteVersion: download.TransferRouteVersion, Phase: models.TransferTaskStatusQueued, CleanupStatus: models.TransferCleanupPending, TotalFiles: len(manifest.Files), CreatedAt: now, UpdatedAt: now}
 	provider := models.StorageTypeLocal
 	resourceKey := "library:" + strconv.FormatUint(uint64(*download.TargetLibraryID), 10)
-	if download.TargetStorageType == models.StorageTypePan115 && download.TargetConnectionID != nil {
-		provider = cloudpkg.ProviderPan115
+	if transferCloudProvider(download.TargetStorageType) && download.TargetConnectionID != nil {
+		provider = download.TargetStorageType
 		resourceKey = "connection:" + strconv.FormatUint(uint64(*download.TargetConnectionID), 10)
 	}
 	if download.TransferRouteVersion == models.TransferRouteVersionCurrent && download.TransferRouteKind == models.TransferRouteCrossSource {
@@ -213,6 +230,9 @@ func (s *TransferService) EnqueuePackage(download models.DownloadTask, manifest,
 	}
 	if err == nil {
 		serverlog.OperationMediaTransfer.Event(s.log.Info()).Str("task_id", record.ID).Str("download_task_id", download.ID).Uint("library_id", record.LibraryID).Int("files", len(manifest.Files)).Msg(serverlog.OperationMediaTransfer.Message("已进入整理队列"))
+		fields := transferBusinessFields(record, download)
+		fields["related_job_id"], fields["related_task_id"], fields["total_count"] = download.JobID, download.ID, len(manifest.Files)
+		serverlog.RecordBusiness(context.Background(), s.log, serverlog.OperationMediaTransfer, serverlog.BusinessEvent{Code: "transfer.enqueued", Stage: "enqueue", Outcome: "accepted", Message: "媒体整理任务已持久保存，关联原下载任务；文件移动、重命名和入库仍待执行", Fields: fields})
 	}
 	return err
 }
@@ -231,7 +251,8 @@ func ensureDownloadPipelineActive(db *gorm.DB, downloadTaskID string) error {
 }
 
 type TransferWorker struct {
-	service *TransferService
+	service           *TransferService
+	pendingCloudExits sync.Map // owner ID -> original permit after all synchronous calls have returned
 }
 
 func NewTransferWorker(service *TransferService) *TransferWorker {
@@ -266,7 +287,7 @@ type TransferPlanSummary struct {
 	SkippedFiles   int                       `json:"skipped_files"`
 }
 
-func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job ClaimedJob) WorkerResult {
+func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job ClaimedJob) (result WorkerResult) {
 	started := time.Now()
 	var payload transferJobPayload
 	if err := json.Unmarshal([]byte(job.Job.PayloadJSON), &payload); err != nil || payload.TransferTaskID == "" {
@@ -276,14 +297,25 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 	if err := w.service.db.First(&task, "id = ?", payload.TransferTaskID).Error; err != nil {
 		return WorkerResult{ErrorCode: "transfer_task_missing", ErrorMessage: "入库任务不存在"}
 	}
-	serverlog.OperationMediaTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Int("total_files", task.TotalFiles).Msg(serverlog.OperationMediaTransfer.Message("开始规划并入库"))
+	var download models.DownloadTask
+	ctx = serverlog.WithBusinessFields(ctx, transferBusinessFields(task, download))
+	w.transferEvent(ctx, task, "transfer.start", "start", "started", "开始本次媒体整理，先复核已保存清单、来源与目标边界；尚未移动或入库文件", map[string]any{"total_count": task.TotalFiles})
+	defer func() {
+		if ctx.Err() == nil && result.ErrorCode == "" && result.RetryAt == nil && result.Wait == nil {
+			result = w.completedTransferResult(task)
+		}
+		w.recordTransferEnd(ctx, task, download, started, result)
+	}()
 	if task.Phase == models.TransferTaskStatusCompleted {
 		return w.finishCompletedTransfer(ctx, task)
 	}
-	var download models.DownloadTask
 	if err := w.service.db.First(&download, "id = ?", task.DownloadTaskID).Error; err != nil {
 		return w.fail(task, "transfer_download_missing", "原下载任务不存在")
 	}
+	if download.BTSelectionGroupID != "" && download.TransferMode != models.MediaLibraryTransferSymlink {
+		download.TransferMode = models.MediaLibraryTransferCopy
+	}
+	ctx = serverlog.WithBusinessFields(ctx, transferBusinessFields(task, download))
 	if download.Phase == models.DownloadTaskStatusCancelled {
 		return WorkerResult{}
 	}
@@ -305,15 +337,25 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		// provider checkpoint produced from an older, unfiltered manifest. Clear
 		// those caches before re-verification so a failed retry cannot continue to
 		// display or resume advertisement files that are no longer trustworthy.
-		if persistErr := w.service.db.Model(&task).Updates(map[string]any{
+		reset := w.service.db.Model(&task)
+		if task.RouteKind == models.TransferRouteSameSourceProvider {
+			// A live or unreconciled cloud operation owns its original plan.
+			// Re-verifying metadata cannot turn it back into a fresh transfer.
+			reset = reset.Where("NOT EXISTS (SELECT 1 FROM catalog_physical_writes WHERE owner_kind=? AND owner_id=? AND state IN ('entered','quiescent'))", CatalogPhysicalTransfer, task.ID)
+		}
+		cleared := reset.Updates(map[string]any{
 			"phase":             models.TransferTaskStatusPlanning,
 			"processed_files":   0,
 			"total_files":       0,
 			"plan_summary_json": "",
 			"cloud_state_json":  "",
 			"updated_at":        time.Now().UTC(),
-		}).Error; persistErr != nil {
+		})
+		if cleared.Error != nil {
 			return w.fail(task, "transfer_state_persist_failed", "旧入库计划清理失败")
+		}
+		if cleared.RowsAffected == 0 {
+			return WorkerResult{ErrorCode: "cloud_transfer_state_invalid", ErrorMessage: "原网盘操作尚未核对完成，已保留原入库计划"}
 		}
 		task.Phase = models.TransferTaskStatusPlanning
 		task.ProcessedFiles = 0
@@ -339,7 +381,11 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		task.TotalFiles = len(verifiedManifest.Files)
 	}
 	if w.service.structure != nil && download.ScrapeTMDBID != nil {
-		if err := w.service.structure.EnsureWorkLayout(ctx, task.OwnerID, task.LibraryID, *download.ScrapeTMDBID, download.ScrapeMediaType); err != nil {
+		if err := w.service.structure.EnsureWorkLayout(ctx, task.OwnerID, task.LibraryID, *download.ScrapeTMDBID, download.ScrapeMediaType, &job); err != nil {
+			var waiting *structureRepairWaitError
+			if errors.As(err, &waiting) {
+				return waiting.result
+			}
 			return w.fail(task, CodeMediaLibraryStructureApplyFailed, "已有作品目录修复失败，未继续写入新内容")
 		}
 	}
@@ -405,6 +451,7 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 	}
 	task.PlanSummaryJSON = encodedSummary
 	task.TotalFiles = len(plan)
+	w.transferEvent(ctx, task, "transfer.plan", "planning", "planned", fmt.Sprintf("已生成 %d 项安全整理计划，方式：%s；具体来源、目标及文件名将在实际执行时逐项记录", len(plan), transferModeMessage(download.TransferMode)), map[string]any{"total_count": len(plan), "transfer_mode": download.TransferMode})
 	policy := download.ConflictPolicy
 	if response := transferActionResponse(job.Job.CheckpointJSON); response != "" {
 		policy = response
@@ -421,6 +468,7 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		}
 	}
 	if conflicts > 0 && policy == models.MediaLibraryConflictAsk {
+		w.transferEvent(ctx, task, "transfer.conflict", "conflict", "waiting", fmt.Sprintf("发现 %d 个同名目标，等待选择覆盖、跳过或重命名；尚未处理这些冲突文件", conflicts), map[string]any{"conflict_count": conflicts, "conflict_decision": policy})
 		return WorkerResult{Wait: &WaitForAction{ActionType: "transfer_conflict", Prompt: "目标媒体库存在同名文件，请选择处理方式", Options: []string{models.MediaLibraryConflictOverwrite, models.MediaLibraryConflictSkip, models.MediaLibraryConflictRename}, Preview: map[string]string{"媒体库": task.LibraryName, "冲突文件": strconv.Itoa(conflicts)}, Checkpoint: map[string]any{"conflict_count": conflicts}}}
 	}
 	_ = w.service.db.Model(&task).Updates(map[string]any{"phase": models.TransferTaskStatusTransferring, "updated_at": time.Now().UTC()}).Error
@@ -462,14 +510,35 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 		if base, ok := renameGroups[item.Group]; ok {
 			item.Destination = base + strings.TrimPrefix(item.Destination, item.Group)
 		}
-		destination, skip, err := resolveTransferConflict(item, policy, download.TransferMode)
+		display := localFileDisplay(download, targetRoot, item)
+		skipReason := ""
+		destination, skip, err := resolveTransferConflictObserved(item, policy, download.TransferMode, func(reason string) {
+			skipReason = reason
+			if reason == "overwrite_removed" {
+				w.transferEvent(ctx, task, "file.overwrite", "conflict", "confirmed", "已移除受控目标位置的同名文件，来源文件尚待整理："+display.description(), display.fields())
+			}
+		})
 		if err != nil {
+			w.transferEvent(ctx, task, "file.conflict_failed", "conflict", "failed", "目标冲突处理失败，未继续本文件操作："+display.description(), display.fields())
 			return w.fail(task, "transfer_conflict_failed", "无法处理目标文件冲突")
 		}
+		item.Destination = destination
+		display = localFileDisplay(download, targetRoot, item)
 		if !skip {
-			if err := executeTransfer(download.TransferMode, item.Source, destination, targetRoot); err != nil {
+			w.transferEvent(ctx, task, "file.start", "organize", "started", "开始"+transferModeMessage(download.TransferMode)+"："+display.description(), display.fields())
+			if err := executeTransferObserved(download.TransferMode, item.Source, destination, targetRoot, func(outcome, message string) {
+				w.transferEvent(ctx, task, "file.result", "organize", outcome, message+"："+display.description(), display.fields())
+			}); err != nil {
 				return w.fail(task, "transfer_write_failed", "文件入库失败")
 			}
+		} else {
+			outcome, message := "skipped", "同名目标已按跳过策略保留，未移动或覆盖来源文件"
+			if skipReason == "already_applied" {
+				outcome, message = "reused", "已由现有文件核验确认原操作完成，本轮不重复执行"
+			}
+			fields := display.fields()
+			fields["conflict_decision"] = policy
+			w.transferEvent(ctx, task, "file.skipped", "conflict", outcome, message+"："+display.description(), fields)
 		}
 		var completedRelative string
 		{
@@ -545,6 +614,23 @@ func (w *TransferWorker) Run(ctx context.Context, runtime JobRuntime, job Claime
 	serverlog.OperationMediaTransfer.Event(w.service.log.Info()).Str("task_id", task.ID).Uint("library_id", task.LibraryID).Str("transfer_mode", download.TransferMode).Int("files", len(plan)).Int64("duration_ms", time.Since(started).Milliseconds()).Msg(serverlog.OperationMediaTransfer.Message("完成"))
 	task.Phase = models.TransferTaskStatusCompleted
 	return w.finishCompletedTransfer(ctx, task)
+}
+
+// A successful worker result also requires the durable transfer to be complete.
+// A request can time out while the parent lease and original Node work are live.
+func (w *TransferWorker) completedTransferResult(task models.TransferTask) WorkerResult {
+	var current models.TransferTask
+	if err := w.service.db.First(&current, "id = ? AND job_id = ?", task.ID, task.JobID).Error; err != nil {
+		return WorkerResult{ErrorCode: "transfer_state_persist_failed", ErrorMessage: "整理状态暂时无法核对"}
+	}
+	if current.Phase == models.TransferTaskStatusCompleted {
+		return WorkerResult{}
+	}
+	if errors.Is(ensureDownloadPipelineActive(w.service.db, current.DownloadTaskID), context.Canceled) {
+		return WorkerResult{}
+	}
+	next := time.Now().UTC().Add(15 * time.Second)
+	return WorkerResult{RetryAt: &next, ErrorCode: "transfer_reconciliation_pending", ErrorMessage: "原整理尚未完成，将继续核对原操作"}
 }
 
 func newTransferPlanSummary(plan []transferPlanItem) (TransferPlanSummary, error) {
@@ -1311,16 +1397,26 @@ func transferAlreadyApplied(mode string, item transferPlanItem) bool {
 }
 
 func resolveTransferConflict(item transferPlanItem, policy, mode string) (string, bool, error) {
+	return resolveTransferConflictObserved(item, policy, mode, nil)
+}
+
+func resolveTransferConflictObserved(item transferPlanItem, policy, mode string, observe func(string)) (string, bool, error) {
 	if _, err := os.Lstat(item.Destination); errors.Is(err, os.ErrNotExist) {
 		return item.Destination, false, nil
 	} else if err != nil {
 		return "", false, err
 	}
 	if transferAlreadyApplied(mode, item) {
+		if observe != nil {
+			observe("already_applied")
+		}
 		return item.Destination, true, nil
 	}
 	switch policy {
 	case models.MediaLibraryConflictSkip:
+		if observe != nil {
+			observe("conflict_skip")
+		}
 		return item.Destination, true, nil
 	case models.MediaLibraryConflictOverwrite:
 		info, err := os.Lstat(item.Destination)
@@ -1329,6 +1425,9 @@ func resolveTransferConflict(item transferPlanItem, policy, mode string) (string
 		}
 		if err := os.Remove(item.Destination); err != nil {
 			return "", false, err
+		}
+		if observe != nil {
+			observe("overwrite_removed")
 		}
 		return item.Destination, false, nil
 	case models.MediaLibraryConflictRename:
@@ -1347,25 +1446,53 @@ func resolveTransferConflict(item transferPlanItem, policy, mode string) (string
 }
 
 func executeTransfer(mode, source, destination, targetRoot string) error {
+	return executeTransferObserved(mode, source, destination, targetRoot, nil)
+}
+
+func executeTransferObserved(mode, source, destination, targetRoot string, observe func(string, string)) error {
+	record := func(outcome, message string) {
+		if observe != nil {
+			observe(outcome, message)
+		}
+	}
 	if ensureWithin(targetRoot, destination) != nil {
+		record("failed", "目标路径未通过边界校验，未执行文件操作")
 		return errors.New("target escapes library root")
 	}
 	if err := ensureSafeDirectoryPath(targetRoot, filepath.Dir(destination), true); err != nil {
+		record("failed", "目标目录不可安全使用，未执行本文件操作")
 		return err
 	}
 	switch mode {
 	case models.MediaLibraryTransferMove:
 		if err := os.Rename(source, destination); err == nil {
+			record("confirmed", "移动及目标文件名已确认，来源文件已移至目标位置")
 			return nil
 		}
 		if err := copyFileAtomic(source, destination); err != nil {
+			record("failed", "跨目录移动的复制阶段失败，未确认目标文件写入")
 			return err
 		}
-		return os.Remove(source)
+		if err := os.Remove(source); err != nil {
+			record("partial", "目标副本已写入，但来源文件移除失败；本次移动尚未全部完成")
+			return err
+		}
+		record("confirmed", "目标副本已写入且来源文件已移除，移动已完成")
+		return nil
 	case models.MediaLibraryTransferCopy:
-		return copyFileAtomic(source, destination)
+		if err := copyFileAtomic(source, destination); err != nil {
+			record("failed", "复制失败，未确认目标文件写入")
+			return err
+		}
+		record("confirmed", "复制与目标文件名已确认，来源文件保留")
+		return nil
 	case models.MediaLibraryTransferSymlink:
-		return os.Symlink(source, destination)
+		if err := os.Symlink(source, destination); err != nil {
+			record("failed", "软链接创建失败，来源文件保留")
+			return err
+		}
+		record("confirmed", "软链接已创建，来源文件保留并继续作为链接目标")
+		return nil
 	default:
 		return errors.New("unsupported transfer mode")
 	}

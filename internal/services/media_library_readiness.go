@@ -44,7 +44,7 @@ const readinessRepairCancelledUnenteredSQL = `EXISTS (
 const readinessRepairActiveSQL = `(r.phase IN ('queued','executing','reconciling') AND NOT (` + readinessRepairCancelledUnenteredSQL + `)) OR
 	(r.phase='failed' AND EXISTS(SELECT 1 FROM jobs retry_job WHERE retry_job.id=r.job_id AND retry_job.job_type='media_library_repair' AND retry_job.status IN ('queued','running')))`
 
-func libraryReadinessRows(db *gorm.DB, ids []uint) (map[uint]MediaLibraryReadiness, error) {
+func libraryExecutionReadinessRows(db *gorm.DB, ids []uint) (map[uint]MediaLibraryReadiness, error) {
 	type row struct {
 		ID                 uint
 		Enabled            bool
@@ -189,6 +189,9 @@ func acceptedLibraryJob(db *gorm.DB, libraryID uint, job models.Job) (bool, erro
 // and baseline-building work must remain runnable, otherwise readiness could
 // never become true. Resource keys are private server-created identities.
 func libraryJobBlocked(db *gorm.DB, job models.Job, caches ...map[uint]MediaLibraryReadiness) (bool, error) {
+	if _, pending, err := pendingDownloadControlTask(db, job); err != nil || pending {
+		return false, err
+	}
 	if job.JobType == JobTypeFollowSearch && strings.HasPrefix(job.ResourceKey, "follow:") {
 		return followReadinessBlocked(db, strings.TrimPrefix(job.ResourceKey, "follow:"))
 	}
@@ -268,6 +271,13 @@ func libraryJobBlocked(db *gorm.DB, job models.Job, caches ...map[uint]MediaLibr
 	}
 	if r.ReadinessStatus == "credentials_required" {
 		return true, nil
+	}
+	if r.ReadinessStatus == "busy" && job.JobType == JobTypeMediaLibraryStructureDiagnosis {
+		// Diagnosis reads the published catalog and checks its version again
+		// before publishing issues. Only the registered job may do this while
+		// a file operation is pending. Repair still needs write admission.
+		accepted, err := acceptedLibraryJob(db, uint(id), job)
+		return !accepted, err
 	}
 	if r.ReadinessStatus == "busy" && job.JobType == "download" {
 		independent, err := downloadIndependentOfLibraryArtifacts(db, job, uint(id))

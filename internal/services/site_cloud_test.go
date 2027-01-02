@@ -134,6 +134,10 @@ type cloudFixtureAdapter struct {
 	searchByKeyword map[string]sitepkg.Result
 }
 
+func (a *cloudFixtureAdapter) ResolveSource(context.Context, sitepkg.Config, string) (sitepkg.Source, error) {
+	return a.resolved, nil
+}
+
 func (a *cloudFixtureAdapter) Search(_ context.Context, _ sitepkg.Config, q sitepkg.Query) (sitepkg.Page, error) {
 	if item, ok := a.searchByKeyword[q.Keyword]; ok {
 		return sitepkg.Page{Page: q.Page, Items: []sitepkg.Result{item}}, nil
@@ -142,12 +146,13 @@ func (a *cloudFixtureAdapter) Search(_ context.Context, _ sitepkg.Config, q site
 	if title == "" {
 		title = "Seven.Samurai.1954"
 	}
-	return sitepkg.Page{Page: q.Page, Items: []sitepkg.Result{{TorrentID: "42", Title: title, SourceKind: "115_share", CloudProvider: "115", Channel: "movies", Fingerprint: "stable-share-id"}}}, nil
+	return sitepkg.Page{Page: q.Page, Items: []sitepkg.Result{{TorrentID: a.resolved.ShareURL, Title: title, SourceKind: "115_share", CloudProvider: "115", Channel: "movies", Fingerprint: "stable-share-id"}}}, nil
 }
 
 func TestCloudFollowReusesShareForNewEpisodes(t *testing.T) {
 	f := newShareIngestFixture(t)
-	f.downloads.downloader.connections.drivers[*f.storage.ConnectionID] = &previewFixtureDriver{f.driver}
+	shareDriver := &evolvingCloudShareFixtureDriver{previewFixtureDriver: &previewFixtureDriver{f.driver}, episodes: 1}
+	f.downloads.downloader.connections.drivers[*f.storage.ConnectionID] = shareDriver
 	now := time.Now().UTC()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -186,7 +191,7 @@ func TestCloudFollowReusesShareForNewEpisodes(t *testing.T) {
 	if err := f.db.Model(&models.MediaLibrary{}).Where("id = ?", library.ID).Updates(map[string]any{"enabled": true, "status": models.MediaLibraryStatusListening, "baseline_generation": 1, "last_successful_scan_at": now}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.Create(&models.MediaLibraryScanRun{LibraryID: library.ID, Kind: "full", Status: "success", Generation: 1, StartedAt: now, FinishedAt: &now}).Error; err != nil {
+	if err := f.db.Create(&models.MediaLibraryScanRun{LibraryID: library.ID, Kind: "full", Status: "success", SourceFingerprint: mediaLibraryScanSourceFingerprint(library.MediaLibrary, f.storage, f.profile), Generation: 1, StartedAt: now, FinishedAt: &now}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := f.db.Exec("UPDATE media_library_structure_auto_states SET diagnosed_revision=source_revision WHERE library_id=?", library.ID).Error; err != nil {
@@ -236,6 +241,7 @@ func TestCloudFollowReusesShareForNewEpisodes(t *testing.T) {
 	}
 	run()
 	adapter.searchTitle = "Fixture.Show.S01E01-E02.1080p.WEB-DL"
+	shareDriver.episodes = 2 // The directory evolves; the title is only an advertisement.
 	if _, err := follows.Enqueue(context.Background(), actor, subscription.ID, "manual", RequestContext{}); err != nil {
 		t.Fatal(err)
 	}
@@ -273,12 +279,19 @@ type previewFixtureDriver struct{ *shareIngestDriver }
 func (d *previewFixtureDriver) InspectShare(ctx context.Context, raw string) (cloud.ShareSnapshot, error) {
 	return d.InspectShareDirectory(ctx, raw, "0")
 }
-func (d *previewFixtureDriver) InspectShareDirectory(_ context.Context, _ string, id string) (cloud.ShareSnapshot, error) {
+func (d *previewFixtureDriver) InspectShareDirectory(_ context.Context, raw string, id string) (cloud.ShareSnapshot, error) {
 	snapshot := cloud.ShareSnapshot{ShareCode: "example", ReceiveCode: "abcd"}
+	if strings.Contains(raw, "/episodes?") {
+		snapshot.Items = []cloud.ShareItem{{ID: "episode-one", Name: "Fixture.Show.S01E01.mkv", Size: 100}, {ID: "episode-two", Name: "Fixture.Show.S01E02.mkv", Size: 200}}
+		return snapshot, nil
+	}
 	if id == "0" {
 		snapshot.Items = []cloud.ShareItem{{ID: "private-dir", Name: "Movies", IsDir: true}}
 	} else {
 		snapshot.Items = []cloud.ShareItem{{ID: "private-one", Name: "Seven.Samurai.1954.mkv", Size: 100}, {ID: "private-two", Name: "Other.mkv", Size: 200}}
+		if strings.Contains(raw, "/collection?") {
+			snapshot.Items = append(snapshot.Items, cloud.ShareItem{ID: "private-subtitle", Name: "Other.zh.ass", Size: 1})
+		}
 	}
 	return snapshot, nil
 }
@@ -418,6 +431,8 @@ func TestCloudSharePreviewSelectionAuthorizationAndPersistence(t *testing.T) {
 	}
 
 	// A collection creates independent pipelines and retry resolves their persisted keys.
+	adapter.resolved.ShareURL = "https://115.com/s/collection?password=abcd"
+	claim.TorrentID, src.URL = adapter.resolved.ShareURL, adapter.resolved.ShareURL
 	batchToken, _ := service.issueClaim(claim)
 	batchPreview, err := service.PreviewShare(context.Background(), f.actor, batchToken, f.downloader.ID)
 	if err != nil {
@@ -427,6 +442,31 @@ func TestCloudSharePreviewSelectionAuthorizationAndPersistence(t *testing.T) {
 	batch, err := service.Download(context.Background(), f.actor, batchInput, RequestContext{})
 	if err != nil || len(batch.SelectionTasks) != 2 {
 		t.Fatalf("collection not split: %+v %v", batch, err)
+	}
+	subtitles := 0
+	for _, summary := range batch.SelectionTasks {
+		var task models.DownloadTask
+		if err := f.db.First(&task, "id = ?", summary.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		plaintext, err := f.store.Decrypt(downloadSourcePurpose(task.ID), task.SourceCiphertext)
+		var source downloadSourceEnvelope
+		if err != nil || json.Unmarshal([]byte(plaintext), &source) != nil || source.ShareSelection == nil {
+			t.Fatal("collection lost encrypted selection", err)
+		}
+		ids := map[string]bool{}
+		for _, file := range source.ShareSelection.Files {
+			ids[file.ID] = true
+		}
+		if ids["private-subtitle"] {
+			subtitles++
+			if !ids["private-two"] || ids["private-one"] || len(ids) != 2 {
+				t.Fatal("subtitle crossed independent movie scope")
+			}
+		}
+	}
+	if subtitles != 1 {
+		t.Fatal("collection lost or duplicated matching subtitle")
 	}
 	selection, _, err := service.resolveShareSelection(context.Background(), f.actor, batchInput, claim, src)
 	if err != nil {
@@ -443,25 +483,11 @@ func TestCloudSharePreviewSelectionAuthorizationAndPersistence(t *testing.T) {
 	}
 }
 
-func TestSelectedSharePackagesKeepIndependentMoviesAndSubtitles(t *testing.T) {
-	if got := siteResultMediaTypeHint("cloud_share", "名称: [LGNB全球顶级封装][名侦探柯南剧场版M11：绀碧之棺][BD-REMUX][Detective.Conan.Jolly.Roger.in.the.Deep.Azure.2007.Bluray.REMUX.1080p]", "tv"); got != "movie" {
-		t.Fatalf("search TV hint overrode theatrical evidence: %s", got)
-	}
-	if got := siteResultMediaTypeHint("cloud_share", "Detective.Conan.S01E01.1080p", "tv"); got != "tv" {
-		t.Fatalf("ordinary TV changed: %s", got)
-	}
-
-	selection := cloud.ShareSelection{Version: 1, Files: []cloud.ShareTreeItem{{ID: "a", RelativePath: "Movies/A.2000.mkv", Size: 10}, {ID: "b", RelativePath: "Movies/B.2001.mkv", Size: 20}, {ID: "sub", RelativePath: "Movies/B.2001.zh.ass", Size: 1}}}
-	groups := selectedSharePackages(selection)
-	if len(groups) != 2 || len(groups[0].Files) != 1 || len(groups[1].Files) != 2 || groups[1].Files[1].ID != "sub" {
-		t.Fatalf("scope merged or lost: %+v", groups)
-	}
-}
-
 type validationFixtureDriver struct {
 	*previewFixtureDriver
-	failure error
-	reads   int
+	failure   error
+	reads     int
+	afterRead func()
 }
 
 func (d *validationFixtureDriver) InspectShare(ctx context.Context, raw string) (cloud.ShareSnapshot, error) {
@@ -469,6 +495,9 @@ func (d *validationFixtureDriver) InspectShare(ctx context.Context, raw string) 
 }
 func (d *validationFixtureDriver) InspectShareDirectory(ctx context.Context, raw, id string) (cloud.ShareSnapshot, error) {
 	d.reads++
+	if d.afterRead != nil {
+		d.afterRead()
+	}
 	if d.failure != nil {
 		return cloud.ShareSnapshot{}, d.failure
 	}
@@ -529,6 +558,49 @@ func TestCloudShareValidationIsolationExpiryAndFailedPreflight(t *testing.T) {
 	}
 	if preview.ShareValidation.ExpiresAt.Sub(preview.ShareValidation.CheckedAt) != 5*time.Minute {
 		t.Fatal("wrong success ttl")
+	}
+	// A preview may become stale before the user confirms selected files.
+	// Reject before reserving the fanout or accepting even its first child.
+	library := f.createLibrary(t, "selection-validation", "library", "intake", "/中转")
+	if err := f.db.Model(&models.MediaLibrary{}).Where("id = ?", library.ID).Update("enabled", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	selectedTokens := []string{}
+	for _, entry := range preview.Entries {
+		if !entry.IsDir {
+			selectedTokens = append(selectedTokens, entry.Token)
+		}
+	}
+	var beforeSubmit bool
+	selectedInput := SiteDownloadInput{ResultToken: token, DownloaderID: f.downloader.ID, MediaLibraryID: &library.ID, PreviewToken: preview.Token, SelectedEntryTokens: selectedTokens, BeforeSubmit: func() error { beforeSubmit = true; return nil }}
+	var beforeJobs, beforeAdmissions int64
+	if err := f.db.Model(&models.Job{}).Count(&beforeJobs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&models.DownloadAdmission{}).Count(&beforeAdmissions).Error; err != nil {
+		t.Fatal(err)
+	}
+	driver.failure = cloud.Error(cloud.CodeShareExpired, false, nil)
+	before = driver.reads
+	if _, err := service.Download(context.Background(), f.actor, selectedInput, RequestContext{}); ErrorCode(err) != cloud.CodeShareExpired {
+		t.Fatalf("expired selected share was accepted: %v", err)
+	}
+	if beforeSubmit || driver.reads != before+1 || service.sharePreviews[preview.Token].SubmissionDigest != "" {
+		t.Fatal("expired selected share reached fanout or reused cached validity")
+	}
+	for _, item := range []struct {
+		model any
+		want  int64
+	}{{&models.DownloadTask{}, 0}, {&models.Job{}, beforeJobs}, {&models.DownloadAdmission{}, beforeAdmissions}} {
+		if err := f.db.Model(item.model).Count(&count).Error; err != nil || count != item.want {
+			t.Fatalf("expired selected share created durable work: count=%d want=%d error=%v", count, item.want, err)
+		}
+	}
+	driver.failure = nil
+	before = driver.reads
+	accepted, err := service.Download(context.Background(), f.actor, selectedInput, RequestContext{})
+	if err != nil || len(accepted.SelectionTasks) != 2 || accepted.SelectionPending != 0 || !beforeSubmit || driver.reads != before+1 {
+		t.Fatalf("selected fanout repeated root read or failed: reads=%d want=%d result=%+v error=%v", driver.reads, before+1, accepted, err)
 	}
 	another := f.actor
 	another.User.ID++

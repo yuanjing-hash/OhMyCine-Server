@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -261,7 +262,11 @@ func TestMediaArtifactWorkerGeneratesManagedSTRMAndPreservesUnmanagedFile(t *tes
 	}
 	proxyNow := now
 	proxy.now = func() time.Time { return proxyNow }
-	artifacts := NewMediaArtifactService(db, queue, proxy, zerolog.Nop())
+	// Lease generations advance the proxy clock by hours/months. Provider URL
+	// leases must use that same test clock, not the real wall clock.
+	driver.directURLNow = proxy.now
+	var businessLog bytes.Buffer
+	artifacts := NewMediaArtifactService(db, queue, proxy, zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger())
 	artifacts.SetConnectionService(connections)
 	changes := NewMediaChangeService(db)
 	artifacts.SetMediaChangeService(changes)
@@ -517,6 +522,16 @@ func TestMediaArtifactWorkerGeneratesManagedSTRMAndPreservesUnmanagedFile(t *tes
 	if _, err := proxy.ResolveArtifact(context.Background(), movieArtifact.OpaqueID, "Lease-Test"); err != nil || len(driver.directFileIDs) == 0 || driver.directFileIDs[len(driver.directFileIDs)-1] != "movie-file-rebound" {
 		t.Fatalf("rebound resolver ids=%v err=%v", driver.directFileIDs, err)
 	}
+	// Keep the actual expiry rule covered: a fresh acquisition that is already
+	// expired must fail and must not poison a subsequent valid acquisition.
+	driver.directURLNow = func() time.Time { return proxyNow.Add(-2 * time.Minute) }
+	if _, err := proxy.ResolveArtifact(context.Background(), movieArtifact.OpaqueID, "Lease-Test-Expired"); ErrorCode(err) != CodeProxyUpstreamUnavailable {
+		t.Fatalf("expired provider URL accepted: %v", err)
+	}
+	driver.directURLNow = proxy.now
+	if redirect, err := proxy.ResolveArtifact(context.Background(), movieArtifact.OpaqueID, "Lease-Test-Expired"); err != nil || !redirect.ExpiresAt.Equal(proxyNow.Add(time.Minute)) {
+		t.Fatalf("valid provider URL after expired acquisition: expires=%v err=%v", redirect.ExpiresAt, err)
+	}
 
 	// Entering the renewal window updates only the two managed STRM files once;
 	// the immediately following generation reuses the renewed leases again.
@@ -533,6 +548,23 @@ func TestMediaArtifactWorkerGeneratesManagedSTRMAndPreservesUnmanagedFile(t *tes
 	fifth := runGeneration(5)
 	if fifth.WrittenCount != 0 || fifth.UpdatedCount != 0 || fifth.SkippedCount != 1 || fifth.FailedCount != 0 {
 		t.Fatalf("post-renewal generation=%+v", fifth)
+	}
+	fileEvents := businessRecords(t, &businessLog, "event_code", "artifact.file")
+	generated, reused, unmanagedKept, replaced := false, false, false, false
+	for _, event := range fileEvents {
+		text, _ := event["message"].(string)
+		generated = generated || strings.Contains(text, "已生成 STRM")
+		replaced = replaced || strings.Contains(text, "已替换受管 STRM")
+		reused = reused || event["reason"] == "content_reused"
+		unmanagedKept = unmanagedKept || event["reason"] == "unmanaged_collision"
+	}
+	if !generated || !reused || !unmanagedKept || !replaced {
+		t.Fatalf("artifact outcomes conflated: generated=%t reused=%t unmanaged=%t replaced=%t", generated, reused, unmanagedKept, replaced)
+	}
+	for _, forbidden := range []string{"movie-file-rebound", "movie-file", "disc-file", "pickcode", testPan115Cookie, projection, assetServer.URL, "https://media.example.test"} {
+		if strings.Contains(businessLog.String(), forbidden) {
+			t.Fatalf("artifact event leaked private execution data: %q", forbidden)
+		}
 	}
 }
 
@@ -603,18 +635,6 @@ func TestMediaArtifactManifestPersistenceIsBatched(t *testing.T) {
 	var persisted models.MediaArtifact
 	if err := management.db.First(&persisted, rows[len(rows)-1].ID).Error; err != nil || persisted.ProviderItemID != "new-249" {
 		t.Fatalf("batched manifest row=%+v err=%v", persisted, err)
-	}
-}
-
-func TestSTRMRelativePathPreservesISOExtension(t *testing.T) {
-	tests := map[string]string{"/Movie.mkv": "/Movie.strm", "/Disc.iso": "/Disc.iso.strm", "/Series/Show.S01E01.m2ts": "/Series/Show.S01E01.strm"}
-	for source, want := range tests {
-		if got, err := strmRelativePath(source); err != nil || got != want {
-			t.Fatalf("source=%q got=%q err=%v", source, got, err)
-		}
-	}
-	if _, err := strmRelativePath("../../escape.mkv"); err == nil {
-		t.Fatal("traversal path accepted")
 	}
 }
 

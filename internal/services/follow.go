@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/medialibrary"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/tmdb"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/site/builtin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -33,17 +35,19 @@ type FollowSchedule struct {
 }
 
 type FollowFilters struct {
-	Resolutions          []string `json:"resolutions"`
-	VideoCodecs          []string `json:"video_codecs"`
-	Qualities            []string `json:"qualities"`
-	IncludeKeywords      []string `json:"include_keywords"`
-	ExcludeKeywords      []string `json:"exclude_keywords"`
-	ReleaseGroups        []string `json:"release_groups"`
-	ExcludeReleaseGroups []string `json:"exclude_release_groups"`
-	MinSeeders           int      `json:"min_seeders"`
-	MaxAgeHours          *int     `json:"max_age_hours"`
-	MinSizeBytes         *int64   `json:"min_size_bytes"`
-	MaxSizeBytes         *int64   `json:"max_size_bytes"`
+	AcquisitionPreference string          `json:"acquisition_preference,omitempty"`
+	Subtitles             *SubtitlePolicy `json:"subtitles,omitempty"`
+	Resolutions           []string        `json:"resolutions"`
+	VideoCodecs           []string        `json:"video_codecs"`
+	Qualities             []string        `json:"qualities"`
+	IncludeKeywords       []string        `json:"include_keywords"`
+	ExcludeKeywords       []string        `json:"exclude_keywords"`
+	ReleaseGroups         []string        `json:"release_groups"`
+	ExcludeReleaseGroups  []string        `json:"exclude_release_groups"`
+	MinSeeders            int             `json:"min_seeders"`
+	MaxAgeHours           *int            `json:"max_age_hours"`
+	MinSizeBytes          *int64          `json:"min_size_bytes"`
+	MaxSizeBytes          *int64          `json:"max_size_bytes"`
 }
 
 type FollowExecutionSnapshot struct {
@@ -78,13 +82,14 @@ type FollowLibraryOption struct {
 }
 
 type FollowDefaults struct {
-	Snapshot          FollowExecutionSnapshot `json:"snapshot"`
-	Sites             []FollowSiteOption      `json:"sites"`
-	Downloaders       []FollowOption          `json:"downloaders"`
-	MediaLibraries    []FollowLibraryOption   `json:"media_libraries"`
-	SubscribedSeasons []int                   `json:"subscribed_seasons"`
-	Coverage          MediaCoverage           `json:"coverage"`
-	UnavailableReason string                  `json:"unavailable_reason,omitempty"`
+	PolicyDefaultsRevision uint64                  `json:"policy_defaults_revision"`
+	Snapshot               FollowExecutionSnapshot `json:"snapshot"`
+	Sites                  []FollowSiteOption      `json:"sites"`
+	Downloaders            []FollowOption          `json:"downloaders"`
+	MediaLibraries         []FollowLibraryOption   `json:"media_libraries"`
+	SubscribedSeasons      []int                   `json:"subscribed_seasons"`
+	Coverage               MediaCoverage           `json:"coverage"`
+	UnavailableReason      string                  `json:"unavailable_reason,omitempty"`
 }
 
 type CreateFollowInput struct {
@@ -101,8 +106,11 @@ type UpdateFollowInput struct {
 }
 
 type FollowSummary struct {
+	CaughtUp         bool                    `json:"caught_up"`
+	Wait             *FollowWait             `json:"wait,omitempty"`
 	ID               string                  `json:"id"`
 	OwnerID          uint                    `json:"owner_id"`
+	OwnerName        string                  `json:"owner_name,omitempty"`
 	MediaType        string                  `json:"media_type"`
 	TMDBID           int64                   `json:"tmdb_id"`
 	Title            string                  `json:"title"`
@@ -115,6 +123,7 @@ type FollowSummary struct {
 	ProgressPresent  int                     `json:"progress_present"`
 	ProgressMissing  int                     `json:"progress_missing"`
 	LastRunID        *string                 `json:"last_run_id,omitempty"`
+	LastRun          *FollowRunSummary       `json:"last_run,omitempty"`
 	LastRunAt        *time.Time              `json:"last_run_at,omitempty"`
 	NextRunAt        *time.Time              `json:"next_run_at,omitempty"`
 	LastErrorCode    string                  `json:"last_error_code"`
@@ -130,6 +139,7 @@ type FollowPage struct {
 	PageSize int             `json:"page_size"`
 }
 type FollowRunSummary struct {
+	Wait                 *FollowWait    `json:"wait,omitempty"`
 	ID                   string         `json:"id"`
 	JobID                string         `json:"job_id"`
 	Trigger              string         `json:"trigger"`
@@ -154,6 +164,7 @@ type followJobPayload struct {
 }
 
 type FollowService struct {
+	log           zerolog.Logger
 	db            *gorm.DB
 	audit         *AuditService
 	queue         *QueueService
@@ -166,8 +177,11 @@ type FollowService struct {
 }
 
 func NewFollowService(db *gorm.DB, audit *AuditService, queue *QueueService, coverage *MediaCoverageService, authorization *AuthorizationService) *FollowService {
-	return &FollowService{db: db, audit: audit, queue: queue, coverage: coverage, authorization: authorization, now: func() time.Time { return time.Now().UTC() }}
+	return &FollowService{db: db, audit: audit, queue: queue, coverage: coverage, authorization: authorization, log: zerolog.Nop(), now: func() time.Time { return time.Now().UTC() }}
 }
+
+// SetLogger is optional for existing service consumers and local fixtures.
+func (s *FollowService) SetLogger(log zerolog.Logger) { s.log = log }
 
 func (s *FollowService) SetDownloadService(downloads *DownloadService) { s.downloads = downloads }
 
@@ -261,7 +275,7 @@ func (s *FollowService) Defaults(ctx context.Context, actor Actor, tmdbID int64)
 	}
 	authorizedDownloaders := make([]models.Downloader, 0, len(downloaders))
 	for _, item := range downloaders {
-		if !actor.CanResource(authz.PermissionDownloadsCreate, models.AuthorizationResourceDownloader, item.ID) {
+		if !canUseDownloader(actor, item) {
 			continue
 		}
 		var connectionID *uint
@@ -290,6 +304,13 @@ func (s *FollowService) Defaults(ctx context.Context, actor Actor, tmdbID int64)
 	result.Snapshot.Schedule = FollowSchedule{Kind: "interval", Minutes: 360}
 	result.Snapshot.MaxResourcesPerRun = 3
 	result.Snapshot.Filters = FollowFilters{Resolutions: []string{}, VideoCodecs: []string{}, Qualities: []string{}, IncludeKeywords: []string{}, ExcludeKeywords: []string{}, ReleaseGroups: []string{}, ExcludeReleaseGroups: []string{}, MinSeeders: 1}
+	policyDefaults, err := s.policyDefaults(ctx)
+	if err != nil {
+		return FollowDefaults{}, err
+	}
+	result.PolicyDefaultsRevision = policyDefaults.Revision
+	result.Snapshot.Filters.Subtitles = &policyDefaults.Subtitles
+	result.Snapshot.Filters.AcquisitionPreference = policyDefaults.AcquisitionPreference
 	type routeChoices struct {
 		source       string
 		byDownloader map[string]map[uint]SourceRouteChoice
@@ -419,7 +440,35 @@ func (s *FollowService) List(actor Actor, page, pageSize int, status string) (Fo
 	if !actor.Can(authz.PermissionFollowsReadAll) {
 		query = query.Where("owner_id = ?", actor.User.ID)
 	}
-	if status != "" {
+	// Older completed rows still have a next check: they meant only caught up.
+	// Resolve their terminal state from current local facts before pagination.
+	finished := []string{}
+	finishedIDs := make(map[string]bool)
+	if status == "current" || status == models.FollowStatusCompleted {
+		var legacy []models.FollowSubscription
+		if err := query.Session(&gorm.Session{}).Where("status = ? AND next_run_at IS NOT NULL", models.FollowStatusCompleted).Order("id").Limit(1000).Find(&legacy).Error; err != nil {
+			return FollowPage{}, err
+		}
+		for id, metadata := range s.catalogMetadata(actor, legacy) {
+			if metadata.finished {
+				finished = append(finished, id)
+				finishedIDs[id] = true
+			}
+		}
+	}
+	if status == "current" {
+		query = query.Where("status <> ? OR next_run_at IS NOT NULL", models.FollowStatusCompleted)
+		if len(finished) > 0 {
+			query = query.Where("id NOT IN ?", finished)
+		}
+	} else if status == models.FollowStatusCompleted {
+		query = query.Where("status = ?", models.FollowStatusCompleted)
+		if len(finished) > 0 {
+			query = query.Where("next_run_at IS NULL OR id IN ?", finished)
+		} else {
+			query = query.Where("next_run_at IS NULL")
+		}
+	} else if status != "" {
 		query = query.Where("status = ?", status)
 	}
 	var total int64
@@ -438,6 +487,21 @@ func (s *FollowService) List(actor Actor, page, pageSize int, status string) (Fo
 		}
 		list = append(list, item)
 	}
+	metadata := s.catalogMetadata(actor, rows)
+	if status == "current" || status == models.FollowStatusCompleted {
+		for _, row := range rows {
+			observed := metadata[row.ID]
+			observed.finished = finishedIDs[row.ID]
+			metadata[row.ID] = observed
+		}
+	}
+	projectFollowCatalogMetadata(rows, list, metadata)
+	if err := s.projectOwnerNames(list); err != nil {
+		return FollowPage{}, err
+	}
+	if err := s.projectCurrentRuns(actor, rows, list); err != nil {
+		return FollowPage{}, err
+	}
 	return FollowPage{List: list, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
@@ -446,7 +510,19 @@ func (s *FollowService) Get(actor Actor, id string) (FollowSummary, error) {
 	if err != nil {
 		return FollowSummary{}, err
 	}
-	return followSummaryForActor(actor, record)
+	item, err := followSummaryForActor(actor, record)
+	if err != nil {
+		return item, err
+	}
+	items := []FollowSummary{item}
+	projectFollowCatalogMetadata([]models.FollowSubscription{record}, items, s.catalogMetadata(actor, []models.FollowSubscription{record}))
+	if err = s.projectOwnerNames(items); err != nil {
+		return FollowSummary{}, err
+	}
+	if err = s.projectCurrentRuns(actor, []models.FollowSubscription{record}, items); err != nil {
+		return FollowSummary{}, err
+	}
+	return items[0], nil
 }
 
 func (s *FollowService) Update(ctx context.Context, actor Actor, id string, input UpdateFollowInput, request RequestContext) (FollowSummary, error) {
@@ -551,7 +627,15 @@ func (s *FollowService) SetPaused(actor Actor, id string, paused bool, request R
 	if err := s.db.First(&updated, "id = ?", id).Error; err != nil {
 		return FollowSummary{}, err
 	}
-	return followSummaryForActor(actor, updated)
+	item, err := followSummaryForActor(actor, updated)
+	if err != nil {
+		return FollowSummary{}, err
+	}
+	items := []FollowSummary{item}
+	if err = s.projectOwnerNames(items); err != nil {
+		return FollowSummary{}, err
+	}
+	return items[0], nil
 }
 
 func (s *FollowService) Delete(actor Actor, id string, request RequestContext) error {
@@ -571,7 +655,8 @@ func (s *FollowService) Delete(actor Actor, id string, request RequestContext) e
 }
 
 func (s *FollowService) Runs(actor Actor, id string) ([]FollowRunSummary, error) {
-	if _, err := s.load(actor, id, "read"); err != nil {
+	record, err := s.load(actor, id, "read")
+	if err != nil {
 		return nil, err
 	}
 	var rows []models.FollowRun
@@ -580,20 +665,31 @@ func (s *FollowService) Runs(actor Actor, id string) ([]FollowRunSummary, error)
 	}
 	result := make([]FollowRunSummary, 0, len(rows))
 	for _, row := range rows {
-		summary := map[string]int{}
-		_ = json.Unmarshal([]byte(row.FilterSummaryJSON), &summary)
-		var snapshot FollowExecutionSnapshot
-		if err := json.Unmarshal([]byte(row.ExecutionSnapshotJSON), &snapshot); err != nil {
-			row.ErrorMessage = ""
-		} else {
-			access := jobResourceAccess{LibraryID: snapshot.MediaLibraryID, SiteIDs: snapshot.SiteIDs}
-			if !access.visible(actor) {
-				row.ErrorMessage = ""
-			}
-		}
-		result = append(result, FollowRunSummary{ID: row.ID, JobID: row.JobID, Trigger: row.Trigger, Status: row.Status, SubscriptionRevision: row.SubscriptionRevision, SearchedNamesCount: row.SearchedNamesCount, Candidates: row.Candidates, Selected: row.Selected, FilterSummary: summary, ErrorCode: row.ErrorCode, ErrorMessage: row.ErrorMessage, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CreatedAt: row.CreatedAt})
+		summary, _ := followRunSummaryForActor(actor, record.OwnerID, row, s.now())
+		result = append(result, summary)
 	}
 	return result, nil
+}
+
+func followRunSummaryForActor(actor Actor, ownerID uint, row models.FollowRun, now time.Time) (FollowRunSummary, bool) {
+	counts := map[string]int{}
+	_ = json.Unmarshal([]byte(row.FilterSummaryJSON), &counts)
+	var snapshot FollowExecutionSnapshot
+	visible := row.OwnerID == ownerID && json.Unmarshal([]byte(row.ExecutionSnapshotJSON), &snapshot) == nil
+	access := jobResourceAccess{LibraryID: snapshot.MediaLibraryID, SiteIDs: snapshot.SiteIDs}
+	visible = visible && access.visible(actor)
+	var wait *FollowWait
+	if visible {
+		wait = followRunWait(row, now)
+	} else {
+		row.ErrorMessage = ""
+	}
+	return FollowRunSummary{
+		Wait: wait, ID: row.ID, JobID: row.JobID, Trigger: row.Trigger, Status: row.Status,
+		SubscriptionRevision: row.SubscriptionRevision, SearchedNamesCount: row.SearchedNamesCount,
+		Candidates: row.Candidates, Selected: row.Selected, FilterSummary: counts, ErrorCode: row.ErrorCode,
+		ErrorMessage: row.ErrorMessage, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CreatedAt: row.CreatedAt,
+	}, visible
 }
 
 func (s *FollowService) Enqueue(ctx context.Context, actor Actor, id, trigger string, request RequestContext) (string, error) {
@@ -603,6 +699,9 @@ func (s *FollowService) Enqueue(ctx context.Context, actor Actor, id, trigger st
 	}
 	if record.Status == models.FollowStatusPaused {
 		return "", appError(CodeConflict, "已暂停的订阅不能立即搜索", nil)
+	}
+	if trigger != "manual" && record.Status == models.FollowStatusCompleted && record.NextRunAt == nil {
+		return "", nil
 	}
 	var snapshot FollowExecutionSnapshot
 	if err := json.Unmarshal([]byte(record.ExecutionSnapshotJSON), &snapshot); err != nil {
@@ -844,6 +943,13 @@ func (s *FollowService) validateSnapshotWithRoutes(actor Actor, tmdbID int64, in
 		}
 	}
 	var err error
+	if err = validateAcquisitionPreference(input.Filters.AcquisitionPreference, true); err != nil {
+		return input, nil, err
+	}
+	input.Filters.Subtitles, err = normalizeSubtitlePolicy(input.Filters.Subtitles)
+	if err != nil {
+		return input, nil, err
+	}
 	for _, values := range []*[]string{&input.Filters.Resolutions, &input.Filters.VideoCodecs, &input.Filters.Qualities, &input.Filters.IncludeKeywords, &input.Filters.ExcludeKeywords, &input.Filters.ReleaseGroups, &input.Filters.ExcludeReleaseGroups} {
 		*values, err = normalizeRuleStrings(*values)
 		if err != nil {
@@ -945,7 +1051,195 @@ func (s *FollowService) getSummary(id string) (FollowSummary, error) {
 		}
 		return FollowSummary{}, err
 	}
-	return followSummary(record)
+	item, err := followSummary(record)
+	if err != nil {
+		return FollowSummary{}, err
+	}
+	items := []FollowSummary{item}
+	if err = s.projectOwnerNames(items); err != nil {
+		return FollowSummary{}, err
+	}
+	return items[0], nil
+}
+
+// Resolve only owners of summaries already authorized by the caller. A page
+// uses one query and never loads credentials or requires user-directory access.
+func (s *FollowService) projectOwnerNames(items []FollowSummary) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]uint, 0, len(items))
+	seen := make(map[uint]struct{}, len(items))
+	for _, item := range items {
+		if _, exists := seen[item.OwnerID]; !exists {
+			ids = append(ids, item.OwnerID)
+			seen[item.OwnerID] = struct{}{}
+		}
+	}
+	var owners []struct {
+		ID          uint
+		Username    string
+		DisplayName string
+	}
+	if err := s.db.Model(&models.User{}).Select("id", "username", "display_name").Where("id IN ?", ids).Find(&owners).Error; err != nil {
+		return err
+	}
+	names := make(map[uint]string, len(owners))
+	for _, owner := range owners {
+		name, username := strings.TrimSpace(owner.DisplayName), strings.TrimSpace(owner.Username)
+		if name == "" {
+			name = username
+		} else if username != "" && name != username {
+			name += "（" + username + "）"
+		}
+		names[owner.ID] = name
+	}
+	for i := range items {
+		name, exists := names[items[i].OwnerID]
+		items[i].OwnerName = name
+		if !exists {
+			items[i].OwnerName = "已删除账号"
+		}
+	}
+	return nil
+}
+
+type followCatalogMetadata struct {
+	poster   string
+	finished bool
+}
+
+func followPosterRef(current, observed string) string {
+	if current != "" {
+		return current
+	}
+	if len(observed) <= 1024 && strings.HasPrefix(observed, "/api/v1/discovery/images/") {
+		return observed
+	}
+	return ""
+}
+
+// Fill old missing artwork from the same authorized effective Catalog used by
+// browsing. Reads stay local and bounded; a failure keeps the subscription
+// visible for its existing scheduled reconciliation.
+func (s *FollowService) catalogMetadata(actor Actor, records []models.FollowSubscription) map[string]followCatalogMetadata {
+	result := make(map[string]followCatalogMetadata)
+	if s.coverage == nil || len(records) == 0 {
+		return result
+	}
+	libraries, identities := []uint{}, []int64{}
+	snapshots := make(map[string]FollowExecutionSnapshot, len(records))
+	for _, record := range records {
+		var snapshot FollowExecutionSnapshot
+		if json.Unmarshal([]byte(record.ExecutionSnapshotJSON), &snapshot) != nil || snapshot.MediaLibraryID == 0 || !taskLibraryVisible(actor, snapshot.MediaLibraryID) {
+			continue
+		}
+		snapshots[record.ID] = snapshot
+		libraries = append(libraries, snapshot.MediaLibraryID)
+		identities = append(identities, record.TMDBID)
+	}
+	if len(libraries) == 0 {
+		return result
+	}
+	facade := &MediaLibraryService{db: s.db, catalogStore: s.coverage.catalogStore, metadata: s.coverage.metadata}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = facade.withCatalogReadTx(ctx, func(tx *gorm.DB) error {
+		var enabled []uint
+		if err := tx.Model(&models.MediaLibrary{}).Select("media_libraries.id").
+			Joins("JOIN storages ON storages.id = media_libraries.storage_id").
+			Where("media_libraries.id IN ? AND media_libraries.enabled = ? AND storages.enabled = ?", libraries, true, true).
+			Pluck("media_libraries.id", &enabled).Error; err != nil {
+			return err
+		}
+		libraries = enabled
+		if len(libraries) == 0 {
+			return nil
+		}
+		reader, err := PinCatalogTx(tx, libraries)
+		if err != nil {
+			return err
+		}
+		var details []struct {
+			LibraryID    uint
+			TMDBID       int64
+			MetadataJSON string
+		}
+		ranked := reader.Recognitions().Select("media_library_recognitions.library_id, media_library_recognitions.tmdb_id, media_library_recognitions.metadata_json, ROW_NUMBER() OVER (PARTITION BY media_library_recognitions.library_id, media_library_recognitions.tmdb_id ORDER BY media_library_recognitions.updated_at DESC, media_library_recognitions.id DESC) AS metadata_rank").
+			Where("media_library_recognitions.media_type = ? AND media_library_recognitions.library_id IN ? AND media_library_recognitions.tmdb_id IN ?", "tv", libraries, identities).
+			Where("EXISTS (?)", reader.VisibleEntries().Select("1").Where("media_library_entries.library_id = media_library_recognitions.library_id AND media_library_entries.recognition_id = media_library_recognitions.id AND media_library_entries.match_status = ?", mediaRecognitionStatusMatched))
+		if err := tx.Table("(?) AS ranked_metadata", ranked).Where("metadata_rank = 1").Limit(1000).Scan(&details).Error; err != nil {
+			return err
+		}
+		var coordinates []struct {
+			LibraryID  uint
+			TMDBID     int64
+			Season     int
+			Present    int
+			MinEpisode int
+			MaxEpisode int
+		}
+		if err := reader.VisibleEntries().Select("library_id, tmdb_id, season, COUNT(DISTINCT episode) AS present, MIN(episode) AS min_episode, MAX(episode) AS max_episode").
+			Where("media_type = ? AND library_id IN ? AND tmdb_id IN ? AND season IS NOT NULL AND episode > 0 AND match_status = ?", "tv", libraries, identities, mediaRecognitionStatusMatched).
+			Group("library_id,tmdb_id,season").Limit(20001).Scan(&coordinates).Error; err != nil {
+			return err
+		}
+		counts := make(map[[3]int64][3]int, len(coordinates))
+		if len(coordinates) <= 20000 {
+			for _, row := range coordinates {
+				counts[[3]int64{int64(row.LibraryID), row.TMDBID, int64(row.Season)}] = [3]int{row.Present, row.MinEpisode, row.MaxEpisode}
+			}
+		}
+		byWork := make(map[[2]int64]tmdb.Snapshot, len(details))
+		for _, row := range details {
+			_, snapshot, err := decodeRecognitionMetadata(row.MetadataJSON)
+			if err == nil && snapshot.MediaType == "tv" && snapshot.TMDBID == row.TMDBID {
+				byWork[[2]int64{int64(row.LibraryID), row.TMDBID}] = snapshot
+			}
+		}
+		imageClient := facade.catalogImageClientTx(tx)
+		for _, record := range records {
+			selected, allowed := snapshots[record.ID]
+			if !allowed {
+				continue
+			}
+			snapshot, found := byWork[[2]int64{int64(selected.MediaLibraryID), record.TMDBID}]
+			if !found {
+				continue
+			}
+			metadata := followCatalogMetadata{poster: catalogImageURLWithClient(imageClient, snapshot.PosterPath, "w500")}
+			metadata.finished = len(selected.Seasons) > 0 && (strings.EqualFold(snapshot.Status, "Ended") || strings.EqualFold(snapshot.Status, "Canceled"))
+			for _, number := range selected.Seasons {
+				declared := 0
+				for _, season := range snapshot.Seasons {
+					if season.SeasonNumber == number {
+						declared = season.EpisodeCount
+						break
+					}
+				}
+				observed := counts[[3]int64{int64(selected.MediaLibraryID), record.TMDBID, int64(number)}]
+				metadata.finished = metadata.finished && declared > 0 && observed == [3]int{declared, 1, declared}
+			}
+			result[record.ID] = metadata
+		}
+		return nil
+	})
+	return result
+}
+
+func projectFollowCatalogMetadata(records []models.FollowSubscription, items []FollowSummary, metadata map[string]followCatalogMetadata) {
+	for index, record := range records {
+		if record.Status == models.FollowStatusCompleted && record.NextRunAt != nil {
+			items[index].Status = models.FollowStatusActive
+			if metadata[record.ID].finished {
+				items[index].Status = models.FollowStatusCompleted
+				items[index].NextRunAt = nil
+			}
+		}
+		if items[index].Snapshot.MediaLibraryID != 0 {
+			items[index].PosterRef = followPosterRef(items[index].PosterRef, metadata[record.ID].poster)
+		}
+	}
 }
 
 func followSummary(record models.FollowSubscription) (FollowSummary, error) {
@@ -954,7 +1248,7 @@ func followSummary(record models.FollowSubscription) (FollowSummary, error) {
 		return FollowSummary{}, err
 	}
 	snapshot = normalizeFollowExecutionSnapshot(snapshot)
-	return FollowSummary{ID: record.ID, OwnerID: record.OwnerID, MediaType: record.MediaType, TMDBID: record.TMDBID, Title: record.Title, Year: record.Year, PosterRef: record.PosterRef, Status: record.Status, Revision: record.Revision, Snapshot: snapshot, ProgressTarget: record.ProgressTarget, ProgressPresent: record.ProgressPresent, ProgressMissing: record.ProgressMissing, LastRunID: record.LastRunID, LastRunAt: record.LastRunAt, NextRunAt: record.NextRunAt, LastErrorCode: record.LastErrorCode, LastErrorMessage: record.LastErrorMessage, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt}, nil
+	return FollowSummary{CaughtUp: record.ProgressTarget > 0 && record.ProgressPresent >= record.ProgressTarget && record.ProgressMissing == 0, ID: record.ID, OwnerID: record.OwnerID, MediaType: record.MediaType, TMDBID: record.TMDBID, Title: record.Title, Year: record.Year, PosterRef: record.PosterRef, Status: record.Status, Revision: record.Revision, Snapshot: snapshot, ProgressTarget: record.ProgressTarget, ProgressPresent: record.ProgressPresent, ProgressMissing: record.ProgressMissing, LastRunID: record.LastRunID, LastRunAt: record.LastRunAt, NextRunAt: record.NextRunAt, LastErrorCode: record.LastErrorCode, LastErrorMessage: record.LastErrorMessage, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt}, nil
 }
 
 func normalizeFollowExecutionSnapshot(input FollowExecutionSnapshot) FollowExecutionSnapshot {

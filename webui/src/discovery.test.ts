@@ -18,8 +18,8 @@ describe('discovery contracts', () => {
   it('builds poster, coverage and stable identity resource routes', () => {
     expect(buildDiscoveryMediaSearchPath(' 三体 ', 'tv', 900)).toBe('/api/v1/discovery/media-search?query=%E4%B8%89%E4%BD%93&media_type=tv&page=500')
     expect(discoveryCoveragePath('tv', 100)).toBe('/api/v1/discovery/media/tv/100/coverage')
-    expect(mediaIdentitySearchURL('tv', 100, { season: 0, siteID: 2 }, true)).toBe('/api/v1/discovery/media/tv/100/torrent-search/stream?page=1&season=0&site_id=2')
-    expect(mediaIdentitySearchURL('tv', 100, { siteIDs: [3, 1, 3] }, true)).toBe('/api/v1/discovery/media/tv/100/torrent-search/stream?page=1&site_ids=3&site_ids=1')
+    expect(mediaIdentitySearchURL('tv', 100, { season: 0, siteID: 2 }, true)).toBe('/api/v1/discovery/media/tv/100/torrent-search/stream?page=1&client_capabilities=mixed_discovery_v1&season=0&site_id=2')
+    expect(mediaIdentitySearchURL('tv', 100, { siteIDs: [3, 1, 3] }, true)).toBe('/api/v1/discovery/media/tv/100/torrent-search/stream?page=1&client_capabilities=mixed_discovery_v1&site_ids=3&site_ids=1')
     expect(discoveryResourceRoute({ provider: 'tmdb', provider_id: '100', media_type: 'tv', title: '三体', tmdb_id: 100 })).toEqual({ path: '/discovery/explore', query: { title: '三体', media_type: 'tv', provider: 'tmdb', provider_id: '100', tmdb_id: '100', mode: 'resources', identity: 'tmdb' } })
     expect(coverageStatusLabel('future')).toBe('未播')
   })
@@ -31,7 +31,8 @@ describe('discovery contracts', () => {
     expect(explore).toContain("const mode = ref<'media' | 'resources'>")
     expect(explore).toContain('>搜索</button>')
     expect(explore).toContain('>直接搜索</button>')
-    expect(explore).toContain("route.query.identity === 'tmdb'")
+    // Identity binding and route reuse are exercised through mounted requests
+    // in search-intent-view.test.ts; a raw route flag must not be the authority.
     expect(explore).toContain('mediaIdentitySearchURL')
     expect(explore).toContain('new AbortController()')
     expect(explore).toContain('{ signal: controller.signal }')

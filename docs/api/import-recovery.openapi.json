@@ -1,0 +1,40 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "OhMyCine import recovery",
+    "version": "1.0.0",
+    "description": "Transfer retry and the optional ImportRecovery fields on transfer and download summaries."
+  },
+  "paths": {
+    "/api/v1/jobs/{id}/retry": {
+      "post": {
+        "operationId": "retryTransferJob",
+        "summary": "Retry the original transfer without resubmitting the download",
+        "description": "Use the transfer job ID. Cancelled imports require an eligible completed download. Existing rules for retries of failed jobs still apply.",
+        "security": [{ "sessionCookie": [] }, { "secureSessionCookie": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "content": { "application/json": { "schema": { "type": "object", "example": {} } } } },
+        "responses": {
+          "200": { "description": "Original transfer job queued in the standard response envelope" },
+          "403": { "description": "Job or resource permission denied" },
+          "409": { "description": "Incompatible source edition, transfer state or replacement episode claim" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": { "type": "apiKey", "in": "cookie", "name": "omc_session" },
+      "secureSessionCookie": { "type": "apiKey", "in": "cookie", "name": "__Host-omc_session" }
+    },
+    "schemas": {
+      "ImportRecovery": {
+        "type": "object",
+        "properties": {
+          "can_retry_import": { "type": "boolean", "description": "The user can request a retry of this cancelled transfer." },
+          "retry_import_hint": { "type": "string", "description": "Explanation when the original import cannot resume." }
+        }
+      }
+    }
+  }
+}

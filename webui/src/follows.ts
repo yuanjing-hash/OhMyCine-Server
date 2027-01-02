@@ -2,7 +2,12 @@ import { api, APIError } from '@/api/client'
 import type { MediaCoverage } from '@/discovery'
 
 export interface FollowSchedule { kind: 'interval'; minutes: number }
+export interface SubtitlePolicy { mode: 'ignore' | 'prefer' | 'require'; languages: string[] }
+export type AcquisitionPreference = 'transfer_first' | 'existing_order'
+export interface FollowPolicyDefaults { revision: number; subtitles: SubtitlePolicy; acquisition_preference: AcquisitionPreference; updated_at: string }
 export interface FollowFilters {
+	acquisition_preference?: AcquisitionPreference
+  subtitles?: SubtitlePolicy
   resolutions: string[]; video_codecs: string[]; qualities: string[]
   include_keywords: string[]; exclude_keywords: string[]
   release_groups: string[]; exclude_release_groups: string[]
@@ -16,27 +21,31 @@ export interface FollowOption { id: string; name: string; type: string; connecti
 export interface FollowSiteOption { id: number; name: string; site_type: 'pt' | 'bt' | 'bt_resource' | 'cloud_share' }
 export interface FollowLibraryOption { id: number; name: string; storage_type: string; connection_id?: number }
 export interface FollowDefaults {
+  policy_defaults_revision?: number
   snapshot: FollowExecutionSnapshot; sites: FollowSiteOption[]; downloaders: FollowOption[]
   media_libraries: FollowLibraryOption[]; subscribed_seasons: number[]; coverage: MediaCoverage; unavailable_reason?: string
 }
 export interface FollowRoutePreview {
   available: boolean
   routes: Array<{
-    site_id: number; site_name: string; source_kind: 'pt' | 'bt' | '115_share'
+    site_id: number; site_name: string; source_kind: 'pt' | 'bt' | '115_share' | 'quark_share'
     recommended: { downloader_id: string; media_library_id: number } | null
     reason_code: string; reason_message: string
   }>
 }
 export type FollowStatus = 'active' | 'paused' | 'completed' | 'blocked'
+export interface FollowWait { not_before: string; reason: 'provider_cooldown'; recorded_at: string; server_time: string }
 export interface FollowSummary {
-  id: string; owner_id: number; media_type: 'tv'; tmdb_id: number; title: string; year?: number; poster_ref?: string
+	 wait?: FollowWait
+  id: string; owner_id: number; owner_name?: string; media_type: 'tv'; tmdb_id: number; title: string; year?: number; poster_ref?: string
   status: FollowStatus; revision: number; snapshot: FollowExecutionSnapshot
-  progress_target: number; progress_present: number; progress_missing: number
-  last_run_id?: string; last_run_at?: string; next_run_at?: string
+  progress_target: number; progress_present: number; progress_missing: number; caught_up?: boolean
+  last_run_id?: string; last_run?: FollowRunSummary; last_run_at?: string; next_run_at?: string
   last_error_code: string; last_error_message: string; created_at: string; updated_at: string
 }
 export interface FollowPage { list: FollowSummary[]; total: number; page: number; page_size: number }
 export interface FollowRunSummary {
+	 wait?: FollowWait
   id: string; job_id: string; trigger: 'scheduled' | 'manual' | 'created'
   status: 'queued' | 'running' | 'no_match' | 'submitted' | 'completed' | 'failed' | 'cancelled' | 'stale'
   subscription_revision: number; searched_names_count: number; candidates: number; selected: number
@@ -54,8 +63,8 @@ export function canSubmitFollow(defaults: FollowDefaults | null, snapshot: Follo
   const siteIDs = new Set(defaults.sites.map(item => item.id))
   return snapshot.site_ids.every(id => siteIDs.has(id))
 }
-export function followStatusLabel(status: FollowStatus) { return ({ active: '追更中', paused: '已暂停', completed: '当前已补齐', blocked: '需要处理' } as const)[status] }
-export function followRunStatusLabel(status: FollowRunSummary['status']) { return ({ queued: '等待执行', running: '正在搜索', no_match: '暂无匹配', submitted: '已提交下载', completed: '本次已补齐', failed: '执行受阻', cancelled: '已取消', stale: '已失效' } as const)[status] }
+export function followStatusLabel(status: FollowStatus) { return ({ active: '追更中', paused: '已暂停', completed: '已完成', blocked: '需要处理' } as const)[status] }
+export function followRunStatusLabel(status: FollowRunSummary['status']) { return ({ queued: '等待执行', running: '正在搜索', no_match: '本轮没有可提交资源', submitted: '已提交下载', completed: '本次已补齐', failed: '执行受阻', cancelled: '已取消', stale: '已失效' } as const)[status] }
 export function isFollowRevisionConflict(reason: unknown) { return reason instanceof APIError && reason.errorCode === 'follow_revision_conflict' }
 
 export async function loadFollowDefaults(tmdbID: number) { return api<FollowDefaults>(followDefaultsPath(tmdbID)) }

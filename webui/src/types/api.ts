@@ -223,7 +223,15 @@ export interface MediaClassificationProfileDetail extends MediaClassificationPro
 }
 
 export type MediaLibraryStatus = 'disabled' | 'initializing' | 'attaching_listener' | 'catch_up_reconciliation' | 'listening' | 'initialization_failed'
+export interface ProviderSynchronization {
+  pending_publications?: number; path_repairs?: number; pending_confirmations?: number
+  error_code?: string; next_retry_at?: string | null
+  mode: string; last_complete_at: string | null; pending_directories: number; missing_candidates: number
+  cooldown_until: string | null; estimated_coverage_at: string | null; estimate_is_lower_bound: boolean
+  oldest_pending_at: string | null; delayed: boolean
+}
 export interface MediaLibraryDetail {
+  synchronization?: ProviderSynchronization
   ready?: boolean; readiness_status?: 'ready' | 'disabled' | 'unavailable' | 'credentials_required' | 'repairing' | 'repair_failed' | 'busy' | 'initializing' | 'checking'
 	retirement?: { status: 'deleting'; job_id: string; error_code?: string }
   id: number; name: string; storage_id: number; storage_name: string; profile_id: number; profile_name: string
@@ -276,10 +284,15 @@ export interface MediaCatalogManagedTransfer { transfer_task_id: string; downloa
 export interface MediaCatalogDetail { work: MediaCatalogItem; seasons: MediaCatalogSeason[]; files: MediaCatalogEpisode[]; reorganizable_transfers: MediaCatalogManagedTransfer[] }
 export interface MediaCatalogPage extends PageResponse<MediaCatalogItem> { categories: string[] }
 export interface MediaCatalogDeletionPreview {
+  deletion_id: string
   library_id: number; library_name: string; storage_type: string; title: string; file_count: number; total_bytes: number
   relative_paths: string[]; strm_impact_count: number; missing_count: number; warnings: string[]; confirmation_token: string; expires_at: string
 }
 export interface MediaCatalogDeletionResult { deleted: boolean; removed_files: number; missing_files: number }
+export interface MediaCatalogDeletionProgress {
+  deletion_id?: string; phase: 'preparing' | 'ready' | 'deleting' | 'committing' | 'completed' | 'interrupted'; title: string
+  processed_files: number; total_files: number; removed_files: number; missing_files: number
+}
 export interface MediaLibraryStructureIssue { code: string; kind: 'video' | 'sidecar'; title?: string; current_path?: string; expected_path?: string; conflict_sources?: string[]; conflict_source_count?: number; repairable: boolean }
 export interface MediaLibraryStructureIssueMember { token: string; source_path: string; recommended: boolean }
 export interface MediaLibraryStructureIssueSummary {
@@ -341,8 +354,9 @@ export interface MediaLibraryWritePayload {
 export interface RuntimeLogEntry {
   timestamp: string; level: 'debug' | 'info' | 'warn' | 'error'; message: string; module: string; component: string
   operation?: string; operation_label?: string; plugin_id?: string; fields: Record<string, unknown>
+  event_id?: string; stage?: string; outcome?: string
 }
-export interface RuntimeLogResult { list: RuntimeLogEntry[]; next_cursor?: string; scanned_bytes: number; malformed: number; partial: boolean }
+export interface RuntimeLogResult { list: RuntimeLogEntry[]; next_cursor?: string; snapshot_to?: string; scanned_bytes: number; malformed: number; partial: boolean }
 export interface RuntimeLogFacets { levels: string[]; modules: string[]; components: string[]; operations: string[]; plugin_ids: string[] }
 export interface RuntimeLogPolicy { level: 'debug' | 'info' | 'warn' | 'error'; max_file_mib: number; max_backups: number; retention_days: number; max_total_mib: number }
 export interface RuntimeLogSettings extends RuntimeLogPolicy { revision: number; health: { degraded: boolean; reason?: string } }
@@ -353,8 +367,14 @@ export interface DownloaderCapabilities {
   output_constraint: 'none' | 'local_staging' | 'provider_storage'
   share_receive: boolean
 }
+export interface DownloaderOption {
+  id: string; name: string; type: 'fake' | 'qbittorrent' | 'pan115_offline' | 'quark_share'
+  capabilities: DownloaderCapabilities
+  execution_location: 'server' | 'node'
+}
 export interface DownloaderSummary {
-  id: string; name: string; type: 'fake' | 'qbittorrent' | 'pan115_offline'; base_url: string; enabled: boolean
+  max_concurrent_downloads?: number
+  id: string; name: string; type: 'fake' | 'qbittorrent' | 'pan115_offline' | 'quark_share'; base_url: string; enabled: boolean
   sort_order: number
   execution_location: 'server' | 'node'; node_id?: string; node_name?: string
   downloader_save_root?: string; node_mount_root?: string
@@ -401,7 +421,11 @@ export interface AIRecognitionSettings {
 }
 export interface AIProviderModel { id: string; display_name: string }
 export interface DownloadTaskSummary {
+  acquisition_state?: 'waiting_capacity' | 'active' | 'observing' | 'reconnecting' | 'cloud_ready' | 'cancelled_stop_pending' | 'clock_unknown'
+  offline_started_at?: string; offline_deadline_at?: string; offline_ready_at?: string
+  offline_start_provenance?: 'dispatch' | 'accepted' | 'provider_added'
   wait_reason?: { code: string; message: string }
+  control_pending?: boolean
   id: string; job_id: string; owner_id: number; downloader_id: string | null; downloader_name: string; provider_type: string
   display_name: string; job_status: string; provider_status: string; phase: string; progress: number | null
   bytes_completed: number | null; bytes_total: number | null; download_speed: number | null; upload_speed: number | null
@@ -414,6 +438,7 @@ export interface DownloadTaskSummary {
   identity_status: 'verified' | 'provisional' | 'local_provisional' | ''; identity_locked: boolean; identity_revision: number
   target_library_id: number | null; target_library_name: string; route_kind: string; transfer_mode: string; conflict_policy: string; transfer_phase: string
   transfer_task_id: string; transfer_job_id: string; transfer_job_status: string
+  can_retry_import?: boolean; retry_import_hint?: string
   seeding_task_id: string; seeding_job_id: string; seeding_job_status: string; seeding_phase: string
   lifecycle_scope: 'active' | 'history'
   execution_location: 'server' | 'node'; node_id?: string; node_name?: string
@@ -425,7 +450,8 @@ export interface SeedingSettings {
 }
 export interface SeedingTaskSummary {
   id: string; job_id: string; job_status: string; download_task_id: string; owner_id: number
-  downloader_name: string; display_name: string; provider_type: string; transfer_mode: 'copy' | 'symlink'; delete_data: boolean
+  downloader_name: string; display_name: string; provider_type: string; transfer_mode: 'move' | 'copy' | 'symlink'; delete_data: boolean
+  purpose?: 'source_cleanup' | 'seeding'
   cleanup_enabled: boolean; minimum_seed_minutes: number; minimum_ratio: number; completion_mode: 'all' | 'any'
   phase: 'queued' | 'seeding' | 'cleanup' | 'retained' | 'completed' | 'failed'
   ratio: number | null; seeded_seconds: number | null; uploaded_bytes: number | null; last_sampled_at: string | null

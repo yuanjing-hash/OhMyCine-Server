@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 const (
 	UserStatusActive   = "active"
@@ -150,22 +154,23 @@ func (RemoteTransferFile) TableName() string { return "remote_transfer_files" }
 // result checkpoint for one Node-side storage upload. Rows are dispatched in
 // bounded protocol batches, while the owning transfer has no file-count cap.
 type RemoteUploadFile struct {
-	ID              uint      `gorm:"primaryKey" json:"-"`
-	TransferTaskID  string    `gorm:"size:36;not null;uniqueIndex:idx_remote_upload_ordinal;uniqueIndex:idx_remote_upload_source" json:"-"`
-	DownloadTaskID  string    `gorm:"size:36;not null;index" json:"-"`
-	Ordinal         int       `gorm:"not null;uniqueIndex:idx_remote_upload_ordinal" json:"-"`
-	SourceFileToken string    `gorm:"size:128;not null;uniqueIndex:idx_remote_upload_source" json:"-"`
-	SourceRelative  string    `gorm:"size:2048;not null" json:"-"`
-	TargetRelative  string    `gorm:"size:2048;not null" json:"-"`
-	Size            int64     `gorm:"not null" json:"-"`
-	SHA256          string    `gorm:"size:64;not null" json:"-"`
-	ConflictAction  string    `gorm:"size:32;not null" json:"-"`
-	Status          string    `gorm:"size:24;not null;default:'pending';index" json:"-"`
-	TargetParentID  string    `gorm:"size:128;not null;default:''" json:"-"`
-	TargetItemID    string    `gorm:"size:128;not null;default:''" json:"-"`
-	TargetSHA1      string    `gorm:"size:40;not null;default:''" json:"-"`
-	CreatedAt       time.Time `gorm:"not null" json:"-"`
-	UpdatedAt       time.Time `gorm:"not null" json:"-"`
+	ID               uint      `gorm:"primaryKey" json:"-"`
+	TransferTaskID   string    `gorm:"size:36;not null;uniqueIndex:idx_remote_upload_ordinal;uniqueIndex:idx_remote_upload_source" json:"-"`
+	DownloadTaskID   string    `gorm:"size:36;not null;index" json:"-"`
+	Ordinal          int       `gorm:"not null;uniqueIndex:idx_remote_upload_ordinal" json:"-"`
+	SourceFileToken  string    `gorm:"size:128;not null;uniqueIndex:idx_remote_upload_source" json:"-"`
+	SourceRelative   string    `gorm:"size:2048;not null" json:"-"`
+	TargetRelative   string    `gorm:"size:2048;not null" json:"-"`
+	Size             int64     `gorm:"not null" json:"-"`
+	SHA256           string    `gorm:"size:64;not null" json:"-"`
+	ConflictAction   string    `gorm:"size:32;not null" json:"-"`
+	Status           string    `gorm:"size:24;not null;default:'pending';index" json:"-"`
+	TargetParentID   string    `gorm:"size:128;not null;default:''" json:"-"`
+	TargetItemID     string    `gorm:"size:128;not null;default:''" json:"-"`
+	TargetSHA1       string    `gorm:"size:40;not null;default:''" json:"-"`
+	TargetDigestJSON string    `gorm:"type:text;not null;default:''" json:"-"`
+	CreatedAt        time.Time `gorm:"not null" json:"-"`
+	UpdatedAt        time.Time `gorm:"not null" json:"-"`
 }
 
 func (RemoteUploadFile) TableName() string { return "remote_upload_files" }
@@ -186,17 +191,19 @@ type NodeCredentialGrant struct {
 func (NodeCredentialGrant) TableName() string { return "node_credential_grants" }
 
 type User struct {
-	ID                 uint       `gorm:"primaryKey" json:"id"`
-	Username           string     `gorm:"size:64;not null" json:"username"`
-	UsernameNormalized string     `gorm:"size:64;not null;uniqueIndex" json:"-"`
-	DisplayName        string     `gorm:"size:128;not null" json:"display_name"`
-	PasswordHash       string     `gorm:"not null" json:"-"`
-	Status             string     `gorm:"size:16;not null;index" json:"status"`
-	IsOwner            bool       `gorm:"not null;default:false" json:"is_owner"`
-	AuthzVersion       uint64     `gorm:"not null;default:1" json:"authz_version"`
-	LastLoginAt        *time.Time `json:"last_login_at"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID                 uint           `gorm:"primaryKey" json:"id"`
+	DeletedAt          gorm.DeletedAt `gorm:"<-:update" json:"-"`
+	SortOrder          *int           `gorm:"<-:update" json:"-"`
+	Username           string         `gorm:"size:64;not null" json:"username"`
+	UsernameNormalized string         `gorm:"size:64;not null;uniqueIndex" json:"-"`
+	DisplayName        string         `gorm:"size:128;not null" json:"display_name"`
+	PasswordHash       string         `gorm:"not null" json:"-"`
+	Status             string         `gorm:"size:16;not null;index" json:"status"`
+	IsOwner            bool           `gorm:"not null;default:false" json:"is_owner"`
+	AuthzVersion       uint64         `gorm:"not null;default:1" json:"authz_version"`
+	LastLoginAt        *time.Time     `json:"last_login_at"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
 type Role struct {
@@ -789,27 +796,34 @@ type Pan115PlaybackLease struct {
 // Storage is a registered provider root. It does not classify media or choose a
 // final placement; those responsibilities belong to later library/destination domains.
 type Storage struct {
-	ID                        uint       `gorm:"primaryKey" json:"id"`
-	Name                      string     `gorm:"size:128;not null" json:"name"`
-	NameNormalized            string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
-	Type                      string     `gorm:"size:32;not null" json:"type"`
-	RootPath                  string     `gorm:"type:text;not null" json:"root_path"`
-	RootDisplayPath           string     `gorm:"type:text;not null;default:''" json:"root_display_path"`
-	RootPathNormalized        string     `gorm:"type:text;not null;uniqueIndex" json:"-"`
-	ConnectionID              *uint      `gorm:"index" json:"connection_id"`
-	CatalogConnectionEpoch    uint64     `gorm:"->;not null;default:0" json:"-"`
-	CatalogConnectionRevision uint64     `gorm:"->;not null;default:0" json:"-"`
-	Enabled                   bool       `gorm:"not null;default:true" json:"enabled"`
-	Capabilities              string     `gorm:"type:text;not null" json:"-"`
-	LastProbeExists           bool       `gorm:"not null;default:false" json:"-"`
-	LastProbeReadable         bool       `gorm:"not null;default:false" json:"-"`
-	LastProbeAvailable        bool       `gorm:"not null;default:false" json:"-"`
-	LastProbeFreeBytes        *uint64    `json:"-"`
-	LastProbeTotalBytes       *uint64    `json:"-"`
-	LastProbeErrorCode        string     `gorm:"size:64;not null;default:''" json:"-"`
-	LastProbeCheckedAt        *time.Time `json:"-"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
+	ID                            uint       `gorm:"primaryKey" json:"id"`
+	Name                          string     `gorm:"size:128;not null" json:"name"`
+	NameNormalized                string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
+	Type                          string     `gorm:"size:32;not null" json:"type"`
+	RootPath                      string     `gorm:"type:text;not null" json:"root_path"`
+	RootDisplayPath               string     `gorm:"type:text;not null;default:''" json:"root_display_path"`
+	RootPathNormalized            string     `gorm:"type:text;not null;uniqueIndex" json:"-"`
+	ConnectionID                  *uint      `gorm:"index" json:"connection_id"`
+	CatalogConnectionEpoch        uint64     `gorm:"->;not null;default:0" json:"-"`
+	CatalogConnectionRevision     uint64     `gorm:"->;not null;default:0" json:"-"`
+	Enabled                       bool       `gorm:"not null;default:true" json:"enabled"`
+	Capabilities                  string     `gorm:"type:text;not null" json:"-"`
+	LastProbeExists               bool       `gorm:"not null;default:false" json:"-"`
+	LastProbeReadable             bool       `gorm:"not null;default:false" json:"-"`
+	LastProbeAvailable            bool       `gorm:"not null;default:false" json:"-"`
+	LastProbeFreeBytes            *uint64    `json:"-"`
+	LastProbeTotalBytes           *uint64    `json:"-"`
+	LastProbeErrorCode            string     `gorm:"size:64;not null;default:''" json:"-"`
+	LastProbeCheckedAt            *time.Time `json:"-"`
+	LastCapacityFreeBytes         *uint64    `gorm:"<-:update" json:"-"`
+	LastCapacityTotalBytes        *uint64    `gorm:"<-:update" json:"-"`
+	LastCapacityCheckedAt         *time.Time `gorm:"<-:update" json:"-"`
+	LastCapacitySampledAt         *time.Time `gorm:"<-:update" json:"-"`
+	LastCapacityErrorCode         string     `gorm:"<-:update;size:64;not null;default:''" json:"-"`
+	LastCapacityStatus            string     `gorm:"<-:update;size:32;not null;default:''" json:"-"`
+	LastCapacitySourceFingerprint string     `gorm:"<-:update;size:64;not null;default:''" json:"-"`
+	CreatedAt                     time.Time  `json:"created_at"`
+	UpdatedAt                     time.Time  `json:"updated_at"`
 }
 
 // ProviderEvent is a normalized, credential-free inbox record. The composite
@@ -1641,30 +1655,31 @@ const (
 // Downloader stores only encrypted credentials. Public APIs must use an
 // allowlisted DTO and never serialize this model directly.
 type Downloader struct {
-	ID                    string     `gorm:"primaryKey;size:36" json:"id"`
-	OwnerID               uint       `gorm:"not null;default:0;index" json:"-"`
-	Name                  string     `gorm:"size:128;not null" json:"name"`
-	NameNormalized        string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
-	Type                  string     `gorm:"size:32;not null;index" json:"type"`
-	SortOrder             int        `gorm:"not null;default:0;index" json:"sort_order"`
-	ExecutionLocation     string     `gorm:"size:16;not null;default:'server';index" json:"execution_location"`
-	NodeID                *string    `gorm:"size:36;index" json:"node_id,omitempty"`
-	NodeName              string     `gorm:"size:128;not null;default:''" json:"node_name,omitempty"`
-	BaseURL               string     `gorm:"size:2048;not null;default:''" json:"base_url"`
-	UsernameCiphertext    string     `gorm:"type:text;not null;default:''" json:"-"`
-	PasswordCiphertext    string     `gorm:"type:text;not null;default:''" json:"-"`
-	StorageID             *uint      `gorm:"index" json:"storage_id"`
-	ProviderDirectoryID   string     `gorm:"size:128;not null;default:''" json:"-"`
-	ProviderDirectoryPath string     `gorm:"size:2048;not null;default:''" json:"-"`
-	AutoListenLifeEvents  bool       `gorm:"not null;default:false" json:"auto_listen_life_events"`
-	Enabled               bool       `gorm:"not null;default:true" json:"enabled"`
-	CapabilitiesJSON      string     `gorm:"type:text;not null" json:"-"`
-	LastHealthStatus      string     `gorm:"size:24;not null;default:'unknown'" json:"-"`
-	LastHealthVersion     string     `gorm:"size:64;not null;default:''" json:"-"`
-	LastHealthErrorCode   string     `gorm:"size:96;not null;default:''" json:"-"`
-	LastHealthCheckedAt   *time.Time `json:"-"`
-	CreatedAt             time.Time  `json:"created_at"`
-	UpdatedAt             time.Time  `json:"updated_at"`
+	MaxConcurrentDownloads int        `gorm:"not null;default:2" json:"max_concurrent_downloads"`
+	ID                     string     `gorm:"primaryKey;size:36" json:"id"`
+	OwnerID                uint       `gorm:"not null;default:0;index" json:"-"`
+	Name                   string     `gorm:"size:128;not null" json:"name"`
+	NameNormalized         string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
+	Type                   string     `gorm:"size:32;not null;index" json:"type"`
+	SortOrder              int        `gorm:"not null;default:0;index" json:"sort_order"`
+	ExecutionLocation      string     `gorm:"size:16;not null;default:'server';index" json:"execution_location"`
+	NodeID                 *string    `gorm:"size:36;index" json:"node_id,omitempty"`
+	NodeName               string     `gorm:"size:128;not null;default:''" json:"node_name,omitempty"`
+	BaseURL                string     `gorm:"size:2048;not null;default:''" json:"base_url"`
+	UsernameCiphertext     string     `gorm:"type:text;not null;default:''" json:"-"`
+	PasswordCiphertext     string     `gorm:"type:text;not null;default:''" json:"-"`
+	StorageID              *uint      `gorm:"index" json:"storage_id"`
+	ProviderDirectoryID    string     `gorm:"size:128;not null;default:''" json:"-"`
+	ProviderDirectoryPath  string     `gorm:"size:2048;not null;default:''" json:"-"`
+	AutoListenLifeEvents   bool       `gorm:"not null;default:false" json:"auto_listen_life_events"`
+	Enabled                bool       `gorm:"not null;default:true" json:"enabled"`
+	CapabilitiesJSON       string     `gorm:"type:text;not null" json:"-"`
+	LastHealthStatus       string     `gorm:"size:24;not null;default:'unknown'" json:"-"`
+	LastHealthVersion      string     `gorm:"size:64;not null;default:''" json:"-"`
+	LastHealthErrorCode    string     `gorm:"size:96;not null;default:''" json:"-"`
+	LastHealthCheckedAt    *time.Time `json:"-"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
 // DownloadSettings is the singleton Server-wide local staging boundary. It is
@@ -1760,6 +1775,7 @@ type Site struct {
 	Enabled              bool       `gorm:"not null;default:true;index" json:"enabled"`
 	Priority             int        `gorm:"not null;default:100;index" json:"priority"`
 	TimeoutSeconds       int        `gorm:"not null;default:12" json:"timeout_seconds"`
+	SearchTimeoutSeconds *int       `json:"search_timeout_seconds"`
 	RateLimitPerMinute   int        `gorm:"not null;default:12" json:"rate_limit_per_minute"`
 	LastHealthStatus     string     `gorm:"size:16;not null;default:'unknown'" json:"last_health_status"`
 	LastHealthErrorCode  string     `gorm:"size:96;not null;default:''" json:"last_health_error_code"`
@@ -1801,6 +1817,22 @@ type CookieCloudPayload struct {
 // DownloadTask is the durable provider fact linked one-to-one to a queue Job.
 // SourceCiphertext may contain PT passkeys and is never exposed or logged.
 type DownloadTask struct {
+	OfflineSettledAt                   *time.Time `json:"-"`
+	OfflineClockState                  string     `gorm:"size:24;not null;default:''" json:"-"`
+	OfflineKind                        string     `gorm:"size:32;not null;default:''" json:"-"`
+	OfflineAccountNamespace            string     `gorm:"size:128;not null;default:''" json:"-"`
+	OfflineResourceDigest              string     `gorm:"size:64;not null;default:''" json:"-"`
+	OfflineRequiredDigest              string     `gorm:"size:64;not null;default:''" json:"-"`
+	OfflineRequiredIntentJSON          string     `gorm:"type:text;not null;default:'{}'" json:"-"`
+	OfflineHistoryRevision             uint64     `gorm:"not null;default:0" json:"-"`
+	OfflineStartedAt                   *time.Time `json:"-"`
+	OfflineStartProvenance             string     `gorm:"size:24;not null;default:''" json:"-"`
+	OfflineDeadlineAt                  *time.Time `gorm:"index" json:"-"`
+	OfflineReadyAt                     *time.Time `json:"-"`
+	OfflineCompletionMode              string     `gorm:"size:24;not null;default:''" json:"-"`
+	OfflineStopPending                 bool       `gorm:"not null;default:false" json:"-"`
+	ContentSelectionRequired           bool       `gorm:"<-:create;not null;default:false" json:"-"`
+	BTSelectionGroupID                 string     `gorm:"size:64;not null;default:'';index" json:"-"`
 	ID                                 string     `gorm:"primaryKey;size:36" json:"id"`
 	OwnerID                            uint       `gorm:"not null;index" json:"owner_id"`
 	JobID                              string     `gorm:"size:36;not null;uniqueIndex" json:"job_id"`
@@ -2011,6 +2043,8 @@ type ScheduleRun struct {
 }
 
 type FollowRun struct {
+	RetryNotBefore        *time.Time `json:"-"`
+	RetryCode             string     `gorm:"size:48;not null;default:''" json:"-"`
 	ID                    string     `gorm:"primaryKey;size:36" json:"id"`
 	SubscriptionID        string     `gorm:"size:36;not null;index" json:"subscription_id"`
 	OwnerID               uint       `gorm:"not null;index" json:"owner_id"`
@@ -2070,6 +2104,7 @@ const (
 // TransferTask is the private durable import fact. ManifestJSON contains
 // provider-relative media names and must never be serialized by an API.
 type TransferTask struct {
+	UploadProgressJSON   string     `gorm:"type:text;not null;default:''" json:"-"`
 	CatalogPublishedAt   *time.Time `json:"-"`
 	ID                   string     `gorm:"primaryKey;size:36" json:"id"`
 	ManagedRevision      uint64     `gorm:"not null;default:0" json:"-"`

@@ -81,7 +81,12 @@ func (s *MediaLibraryService) captureCatalogDeletion(ctx context.Context, librar
 		if len(out.Entries) > maxReorganizationItems {
 			return ErrCatalogBudget
 		}
-		if workKey == "" && len(paths) > 0 {
+		if workKey != "" {
+			out.Assets, err = catalogDeletionWorkAssets(reader, libraryID, workKey, out.Entries)
+			if err != nil {
+				return err
+			}
+		} else if len(paths) > 0 {
 			if err := reader.SourceAssets().Where("library_id=? AND relative_path IN ? AND active=?", libraryID, paths, true).Order("id").Limit(maxReorganizationItems + 1).Find(&out.Assets).Error; err != nil {
 				return err
 			}

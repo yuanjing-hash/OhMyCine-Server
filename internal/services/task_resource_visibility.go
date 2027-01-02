@@ -48,7 +48,7 @@ func downloadSummaryForActor(actor Actor, record models.DownloadTask, item Downl
 func safeDownloadTaskSummary(item DownloadTaskSummary) DownloadTaskSummary {
 	return DownloadTaskSummary{
 		ID: item.ID, JobID: item.JobID, OwnerID: item.OwnerID, DisplayName: "资源权限受限的下载任务",
-		JobStatus: item.JobStatus, ProviderStatus: item.ProviderStatus, Phase: item.Phase,
+		JobStatus: item.JobStatus, ProviderStatus: item.ProviderStatus, Phase: item.Phase, ControlPending: item.ControlPending,
 		Progress: item.Progress, BytesCompleted: item.BytesCompleted, BytesTotal: item.BytesTotal,
 		DownloadSpeed: item.DownloadSpeed, UploadSpeed: item.UploadSpeed, ETASeconds: item.ETASeconds,
 		LastSampledAt: item.LastSampledAt, LastErrorCode: item.LastErrorCode,
@@ -63,14 +63,15 @@ func safeDownloadTaskSummary(item DownloadTaskSummary) DownloadTaskSummary {
 func safeTransferSummary(item TransferSummary) TransferSummary {
 	return TransferSummary{ID: item.ID, OwnerID: item.OwnerID, DownloadTaskID: item.DownloadTaskID, JobID: item.JobID,
 		DisplayName: "资源权限受限的整理任务", Phase: item.Phase, JobStatus: item.JobStatus, RetryAt: item.RetryAt,
-		ProcessedFiles: item.ProcessedFiles, TotalFiles: item.TotalFiles, LastErrorCode: item.LastErrorCode,
+		RecoveryPending: item.RecoveryPending,
+		ProcessedFiles:  item.ProcessedFiles, TotalFiles: item.TotalFiles, LastErrorCode: item.LastErrorCode,
 		CleanupStatus: item.CleanupStatus, CleanupRemoved: item.CleanupRemoved, CleanupErrorCode: item.CleanupErrorCode,
 		CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt, FinishedAt: item.FinishedAt}
 }
 
 func safeSeedingSummary(item SeedingTaskSummary) SeedingTaskSummary {
 	return SeedingTaskSummary{ID: item.ID, JobID: item.JobID, JobStatus: item.JobStatus, DownloadTaskID: item.DownloadTaskID, OwnerID: item.OwnerID,
-		DisplayName: "资源权限受限的做种任务", Phase: item.Phase, Ratio: item.Ratio, SeededSeconds: item.SeededSeconds, UploadedBytes: item.UploadedBytes,
+		DisplayName: "资源权限受限的下载收尾任务", Phase: item.Phase, Ratio: item.Ratio, SeededSeconds: item.SeededSeconds, UploadedBytes: item.UploadedBytes,
 		LastSampledAt: item.LastSampledAt, LastErrorCode: item.LastErrorCode, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt, FinishedAt: item.FinishedAt}
 }
 

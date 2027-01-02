@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,39 +14,108 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/credential"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/database"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
 	"gorm.io/gorm"
 )
 
+// Drive the actual nonfailure RetryLater/Claim boundary without a wall clock
+// sleep. This is a new execution lease, never a second provider submission.
+func finishScheduledDownload(t *testing.T, worker *DownloadWorker, queue *QueueService, claim *ClaimedJob) WorkerResult {
+	t.Helper()
+	for samples := 0; samples < 16; samples++ {
+		result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+		if result.RetryAt == nil || result.ErrorCode != "" {
+			return result
+		}
+		if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", *result.RetryAt); err != nil {
+			t.Fatal(err)
+		}
+		clock, ok := queue.clock.(*fakeQueueClock)
+		if !ok {
+			t.Fatal("fixture needs an injected clock")
+		}
+		clock.now = *result.RetryAt
+		if err := queue.PromoteDueRetries(); err != nil {
+			t.Fatal(err)
+		}
+		next, err := queue.Claim([]string{"download"})
+		if err != nil || next == nil || next.Job.ID != claim.Job.ID {
+			t.Fatalf("observation claim=%+v err=%v", next, err)
+		}
+		old := *claim
+		if next.Attempt.ID != old.Attempt.ID || next.Job.AttemptCount != old.Job.AttemptCount || next.LeaseToken == old.LeaseToken {
+			t.Fatal("ordinary observation did not retain logical attempt with a fresh lease")
+		}
+		if err := queue.Heartbeat(old.Job.ID, old.LeaseToken, nil, nil, nil, nil, nil); ErrorCode(err) != CodeQueueLeaseInvalid {
+			t.Fatalf("old observation heartbeat=%v", err)
+		}
+		if err := queue.Complete(old.Job.ID, old.LeaseToken); ErrorCode(err) != CodeQueueLeaseInvalid {
+			t.Fatalf("old observation completed new lease=%v", err)
+		}
+		*claim = *next
+	}
+	t.Fatal("download did not settle within bounded observations")
+	return WorkerResult{}
+}
+
 type stubDownloadClient struct {
-	mu          sync.Mutex
-	gets        int
-	getCalls    int
-	submits     int
-	source      downloadpkg.Source
-	paused      bool
-	resumed     bool
-	cancelled   bool
-	deleteData  bool
-	cancelErr   error
-	cancelIDs   []string
-	cancelHook  func(string)
-	getErr      error
-	getErrors   []error
-	seedTask    *downloadpkg.Task
-	cleanupErr  error
-	cleanupHook func(string)
-	deletedTags []string
-	submitWait  <-chan struct{}
-	submitSeen  chan<- struct{}
+	mu           sync.Mutex
+	gets         int
+	getCalls     int
+	submits      int
+	source       downloadpkg.Source
+	paused       bool
+	resumed      bool
+	cancelled    bool
+	deleteData   bool
+	cancelErr    error
+	cancelIDs    []string
+	cancelHook   func(string)
+	getErr       error
+	getErrors    []error
+	seedTask     *downloadpkg.Task
+	cleanupErr   error
+	cleanupHook  func(string)
+	deletedTags  []string
+	submitWait   <-chan struct{}
+	submitSeen   chan<- struct{}
+	submitErr    error
+	reconcileErr error
+	reconciles   int
+}
+
+// Only native-route fixtures declare this contract. Ordinary qB fixtures keep
+// their existing BT-only client, while mixed shares/adoption remain nonoffline.
+type sourceAwareNativeStub struct {
+	*stubDownloadClient
+	namespace string
+}
+
+func (c *sourceAwareNativeStub) OfflineOperation(source downloadpkg.Source) downloadpkg.OfflineOperation {
+	if source.Kind != downloadpkg.SourceURL && source.Kind != downloadpkg.SourceTorrent {
+		return downloadpkg.OfflineOperation{}
+	}
+	return downloadpkg.OfflineOperation{Kind: downloadpkg.OfflineOperationCloud, AccountNamespace: c.namespace, KeepOutputStop: true}
+}
+func (c *sourceAwareNativeStub) ObserveOffline(ctx context.Context, id string) (downloadpkg.Task, error) {
+	return c.Get(ctx, id)
+}
+
+type downloadProviderDiagnosticError struct{}
+
+func (downloadProviderDiagnosticError) Error() string { return "private-output-id" }
+func (downloadProviderDiagnosticError) ProviderFailureDetails() (string, int, int, string) {
+	return "reconcile", 200, 12345, "provider_error"
 }
 
 type metadataDownloadClient struct {
 	*stubDownloadClient
 	metadataOnly      bool
 	manifestCalls     int
+	manifestErr       error
 	category          string
 	categoryPath      string
 	routedPath        string
@@ -81,7 +151,11 @@ func (c *metadataDownloadClient) Submit(ctx context.Context, request downloadpkg
 func (c *metadataDownloadClient) Manifest(context.Context, string) (downloadpkg.Manifest, error) {
 	c.mu.Lock()
 	c.manifestCalls++
+	err := c.manifestErr
 	c.mu.Unlock()
+	if err != nil {
+		return downloadpkg.Manifest{}, err
+	}
 	return downloadpkg.Manifest{Name: "Example.Show.S01E01", Complete: true, Files: []downloadpkg.File{{RelativePath: "Example.Show.S01E01/Example.Show.S01E01.mkv", Size: 2 * 1024 * 1024 * 1024}}}, nil
 }
 func (c *metadataDownloadClient) Categories(context.Context) ([]downloadpkg.Category, error) {
@@ -140,8 +214,24 @@ func (c *stubDownloadClient) Submit(_ context.Context, request downloadpkg.Submi
 	defer c.mu.Unlock()
 	c.submits++
 	c.source = request.Source
+	if c.submitErr != nil {
+		return downloadpkg.Task{}, c.submitErr
+	}
 	return downloadpkg.Task{ID: "provider-hash", Status: "downloading"}, nil
 }
+func (c *stubDownloadClient) ReconcileSubmission(_ context.Context, request downloadpkg.SubmitRequest) (downloadpkg.Task, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reconciles++
+	if c.reconcileErr != nil {
+		return downloadpkg.Task{}, c.reconcileErr
+	}
+	if request.Source.URL != c.source.URL {
+		return downloadpkg.Task{}, errors.New("reconciliation source changed")
+	}
+	return downloadpkg.Task{ID: "provider-hash", Status: "downloading"}, nil
+}
+
 func (c *stubDownloadClient) Get(context.Context, string) (downloadpkg.Task, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -232,15 +322,909 @@ func downloadFixture(t *testing.T) (*DownloadService, *DownloaderService, *Queue
 	return downloads, downloaders, queue, actor, client
 }
 
-func TestDownloadQueueResourceDelegatesQBittorrentConcurrency(t *testing.T) {
-	qbit := models.Downloader{ID: "qbit", Type: models.DownloaderTypeQBittorrent}
-	pan := models.Downloader{ID: "pan", Type: models.DownloaderTypePan115Offline}
-	if key := downloadQueueResourceKey(qbit); key != "" {
-		t.Fatalf("qBittorrent resource key=%q, want global guard only", key)
+type offlineLifecycleFixtureState struct {
+	mu                   sync.Mutex
+	clock                *fakeQueueClock
+	starts               map[string]time.Time
+	ids                  map[string]string
+	writes, reads, stops int
+	ready                bool
+	stopErr              error
+	reject, terminal     bool
+	removed              map[string]bool
+}
+type offlineLifecycleFixtureClient struct {
+	state     *offlineLifecycleFixtureState
+	namespace string
+	plan      *downloadpkg.OfflineRequiredPlan
+}
+
+func (c *offlineLifecycleFixtureClient) Test(context.Context) (downloadpkg.Health, error) {
+	return downloadpkg.Health{Version: "fixture"}, nil
+}
+func (c *offlineLifecycleFixtureClient) OfflineOperation(source downloadpkg.Source) downloadpkg.OfflineOperation {
+	if source.Kind != downloadpkg.SourceURL && source.Kind != downloadpkg.SourceTorrent {
+		return downloadpkg.OfflineOperation{}
 	}
-	if key := downloadQueueResourceKey(pan); key != "downloader:pan" {
-		t.Fatalf("115 resource key=%q", key)
+	return downloadpkg.OfflineOperation{Kind: downloadpkg.OfflineOperationCloud, AccountNamespace: c.namespace, KeepOutputStop: true, RequiredFileCompletion: true}
+}
+func (c *offlineLifecycleFixtureClient) BindOfflineRequired(plan downloadpkg.OfflineRequiredPlan) error {
+	c.plan = &plan
+	return nil
+}
+func (c *offlineLifecycleFixtureClient) Submit(ctx context.Context, r downloadpkg.SubmitRequest) (downloadpkg.Task, error) {
+	if err := cloudpkg.RecordOfflineDispatch(ctx, c.state.clock.Now()); err != nil {
+		return downloadpkg.Task{}, err
 	}
+	c.state.mu.Lock()
+	rejected := c.state.reject
+	c.state.mu.Unlock()
+	if rejected {
+		recorded, err := cloudpkg.RecordOfflineNonAcceptance(ctx)
+		if err != nil {
+			return downloadpkg.Task{}, err
+		}
+		if !recorded {
+			return downloadpkg.Task{}, downloadpkg.Error("downloader_submit_unknown", true, nil)
+		}
+		return downloadpkg.Task{}, downloadpkg.WithDefiniteSubmissionNonAcceptance(downloadpkg.Error("downloader_provider_rejected", false, nil))
+	}
+
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	id := "native:" + r.Tag
+	c.state.writes++
+	c.state.starts[id] = c.state.clock.Now()
+	c.state.ids[r.Tag] = id
+	return downloadpkg.Task{ID: id, Status: "running"}, nil
+}
+func (c *offlineLifecycleFixtureClient) ReconcileSubmission(ctx context.Context, r downloadpkg.SubmitRequest) (downloadpkg.Task, error) {
+	c.state.mu.Lock()
+	id := c.state.ids[r.Tag]
+	c.state.mu.Unlock()
+	if id == "" {
+		return downloadpkg.Task{}, downloadpkg.Error("downloader_submit_unknown", true, nil)
+	}
+	return c.Get(ctx, id)
+}
+func (c *offlineLifecycleFixtureClient) Get(_ context.Context, id string) (downloadpkg.Task, error) {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	if c.state.removed[id] {
+		return downloadpkg.Task{}, downloadpkg.Error("downloader_task_not_found", false, nil)
+	}
+	c.state.reads++
+	started := c.state.starts[id]
+	ready := c.state.ready
+	progress := 75.0
+	o := &downloadpkg.OfflineObservation{Version: 1, Kind: downloadpkg.OfflineOperationCloud, OperationID: id, AccountNamespace: c.namespace, StartedAt: &started, StartProvenance: downloadpkg.OfflineStartDispatch, Ready: ready, CompletionMode: downloadpkg.OfflineCompletionAggregate, KeepOutputStop: true}
+	out := downloadpkg.Task{ID: id, Status: "running", Progress: &progress, Completed: ready, Offline: o}
+	if c.state.terminal {
+		o.Ready = false
+		o.TerminalFailure = true
+		out.Completed = false
+		out.Failed = true
+		out.ErrorCode = "downloader_provider_failed"
+		return out, nil
+	}
+
+	if c.plan != nil && ready {
+		digest, _ := c.plan.Digest()
+		manifest := c.fixtureManifest(id)
+		o.RequiredDigest, o.CompletionMode, o.ReadyManifest = digest, downloadpkg.OfflineCompletionRequiredFiles, &manifest
+		out.Completed = false
+	}
+	return out, nil
+}
+func (c *offlineLifecycleFixtureClient) ObserveOffline(ctx context.Context, id string) (downloadpkg.Task, error) {
+	return c.Get(ctx, id)
+}
+func (c *offlineLifecycleFixtureClient) Manifest(_ context.Context, id string) (downloadpkg.Manifest, error) {
+	c.state.mu.Lock()
+	removed := c.state.removed[id]
+	c.state.mu.Unlock()
+	if removed {
+		return downloadpkg.Manifest{}, downloadpkg.Error("downloader_task_not_found", false, nil)
+	}
+	return c.fixtureManifest(id), nil
+}
+func (c *offlineLifecycleFixtureClient) fixtureManifest(id string) downloadpkg.Manifest {
+	m := downloadpkg.Manifest{Name: "Feature", Complete: true}
+	if c.plan != nil {
+		m.Name = c.plan.RootName
+		for _, f := range c.plan.Files {
+			m.Files = append(m.Files, downloadpkg.File{RelativePath: f.RelativePath, Size: f.Size, ProviderItemID: id + ":" + f.RelativePath, ProviderParentID: "owned-root"})
+		}
+	}
+	return m
+}
+func (c *offlineLifecycleFixtureClient) Cancel(_ context.Context, id string, deleteData bool) error {
+	if deleteData {
+		return errors.New("fixture forbids deleting cloud output")
+	}
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	c.state.stops++
+	if c.state.stopErr == nil {
+		if c.state.removed == nil {
+			c.state.removed = map[string]bool{}
+		}
+		c.state.removed[id] = true
+	}
+	return c.state.stopErr
+}
+
+func (c *offlineLifecycleFixtureClient) StopOfflineKeepOutput(ctx context.Context, id string) error {
+	return c.Cancel(ctx, id, false)
+}
+
+func TestDormantNativeDownloadAdmissionsUnblockDistinctQueuedWork(t *testing.T) {
+	downloads, _, queue, actor, _ := downloadFixture(t)
+	worker := NewDownloadWorker(downloads)
+	clock := queue.clock.(*fakeQueueClock)
+	ctx := context.Background()
+	const pan115ID, btID = "capacity-115", "capacity-bt"
+	for _, record := range []models.Downloader{
+		{ID: pan115ID, Name: "115", NameNormalized: "115", Type: models.DownloaderTypePan115Offline, Enabled: true, MaxConcurrentDownloads: 2},
+		{ID: btID, Name: "BT", NameNormalized: "bt", Type: models.DownloaderTypeQBittorrent, Enabled: true, MaxConcurrentDownloads: 2},
+	} {
+		if err := queue.db.Create(&record).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue := func(task models.DownloadTask, control string, hash string) models.DownloadTask {
+		t.Helper()
+		task.OwnerID, task.DisplayName = actor.User.ID, task.ID
+		if task.DownloaderID == nil {
+			id := pan115ID
+			task.DownloaderID, task.ProviderType = &id, models.DownloaderTypePan115Offline
+		}
+		source := downloadSourceEnvelope{Kind: downloadpkg.SourceURL, URL: "magnet:?xt=urn:btih:" + hash}
+		encoded, err := json.Marshal(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task.SourceCiphertext, err = downloads.credentials.Encrypt(downloadSourcePurpose(task.ID), string(encoded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = queue.EnqueueWith(EnqueueJobInput{OwnerID: actor.User.ID, JobType: "download", DisplayName: task.ID, Payload: downloadJobPayload{DownloadTaskID: task.ID, ControlIntent: control}}, func(tx *gorm.DB, job models.Job) error {
+			task.JobID = job.ID
+			return tx.Create(&task).Error
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	seedHeld := func(task models.DownloadTask, updates map[string]any) models.Job {
+		t.Helper()
+		if err := queue.db.Model(&models.Job{}).Where("id = ?", task.JobID).Updates(updates).Error; err != nil {
+			t.Fatal(err)
+		}
+		admission := models.DownloadAdmission{AcquisitionKey: downloadAcquisitionKey(task), DownloaderID: *task.DownloaderID, TaskID: task.ID, State: "held", CreatedAt: clock.Now(), UpdatedAt: clock.Now()}
+		if err := queue.db.Create(&admission).Error; err != nil {
+			t.Fatal(err)
+		}
+		var job models.Job
+		if err := queue.db.First(&job, "id = ?", task.JobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	assertAdmission := func(task models.DownloadTask, state string) {
+		t.Helper()
+		var admission models.DownloadAdmission
+		if err := queue.db.First(&admission, "acquisition_key = ?", downloadAcquisitionKey(task)).Error; err != nil || admission.State != state {
+			t.Fatalf("%s admission=%+v, want %s: %v", task.ID, admission, state, err)
+		}
+	}
+	start, deadline := clock.Now().Add(-40*time.Minute), clock.Now().Add(-10*time.Minute)
+	ghost := enqueue(models.DownloadTask{
+		ID: "expired-native", Phase: models.DownloadTaskStatusCancelled, LastErrorCode: CodeOfflineDeadlineExceeded,
+		OfflineKind: string(downloadpkg.OfflineOperationCloud), OfflineStopPending: true, OfflineStartedAt: &start, OfflineDeadlineAt: &deadline,
+		OfflineStartProvenance: downloadpkg.OfflineStartDispatch, OfflineAccountNamespace: "original-account", OfflineResourceDigest: "original-resource",
+	}, "cancel", strings.Repeat("1", 40))
+	controlDue := clock.Now().Add(time.Minute)
+	ghostJob := seedHeld(ghost, map[string]any{"status": models.JobStatusRetryWait, "next_attempt_at": controlDue, "attempt_count": 95})
+	legacy := enqueue(models.DownloadTask{ID: "failed-legacy", Phase: models.DownloadTaskStatusSubmitting, LastErrorCode: CodeDownloaderStorageUnavailable}, "", strings.Repeat("2", 40))
+	legacyJob := seedHeld(legacy, map[string]any{"status": models.JobStatusFailed, "last_error_code": CodeDownloaderStorageUnavailable, "attempt_count": 1970})
+	btDownloader := btID
+	activeBT := enqueue(models.DownloadTask{ID: "active-bt", DownloaderID: &btDownloader, ProviderType: models.DownloaderTypeQBittorrent, Phase: models.DownloadTaskStatusDownloading, ProviderTaskID: strings.Repeat("3", 40)}, "", strings.Repeat("3", 40))
+	seedHeld(activeBT, map[string]any{"status": models.JobStatusRetryWait, "next_attempt_at": clock.Now().Add(time.Hour)})
+	newPan := enqueue(models.DownloadTask{ID: "new-115", Phase: models.DownloadTaskStatusQueued}, "", strings.Repeat("4", 40))
+	other := enqueue(models.DownloadTask{ID: "new-bt", DownloaderID: &btDownloader, ProviderType: models.DownloaderTypeQBittorrent, Phase: models.DownloadTaskStatusQueued}, "", strings.Repeat("5", 40))
+	claim, err := queue.Claim([]string{"download"})
+	if err != nil || claim == nil || claim.Job.ID != other.JobID {
+		t.Fatalf("other downloader did not advance while 115 was full: %+v %v", claim, err)
+	}
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", clock.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := queue.Claim([]string{"download"}); err != nil || next != nil {
+		t.Fatalf("the two pending records did not occupy both old 115 units: %+v %v", next, err)
+	}
+	if err := worker.RecoverOfflineStops(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertAdmission(ghost, "released")
+	assertAdmission(legacy, "released")
+	assertAdmission(activeBT, "held")
+	for _, before := range []models.DownloadTask{ghost, legacy} {
+		var task models.DownloadTask
+		if err := queue.db.First(&task, "id = ?", before.ID).Error; err != nil || task.Phase != before.Phase || task.LastErrorCode != before.LastErrorCode || task.OfflineStopPending != before.OfflineStopPending || task.OfflineSettledAt != nil || task.SourceCiphertext != before.SourceCiphertext || task.ProviderTaskID != "" {
+			t.Fatalf("retired acquisition facts changed for %s: %v", before.ID, err)
+		}
+	}
+	for _, before := range []models.Job{ghostJob, legacyJob} {
+		var job models.Job
+		if err := queue.db.First(&job, "id = ?", before.ID).Error; err != nil || job.Status != before.Status || job.PayloadJSON != before.PayloadJSON || job.AttemptCount != before.AttemptCount {
+			t.Fatalf("old Job was changed or resubmitted: %s %v", before.ID, err)
+		}
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil || claim.Job.ID != newPan.JobID {
+		t.Fatalf("existing distinct 115 magnet did not advance: %+v %v", claim, err)
+	}
+	assertAdmission(newPan, "held")
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", clock.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = controlDue
+	if err := queue.PromoteDueRetries(); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil || claim.Job.ID != ghost.JobID {
+		t.Fatalf("original stop did not remain runnable: %+v %v", claim, err)
+	}
+	// The required output can be ready while a native stop is still pending.
+	native := downloadpkg.Task{ID: "late-native", Status: "running", Completed: true, Offline: &downloadpkg.OfflineObservation{
+		Version: 1, Kind: downloadpkg.OfflineOperationCloud, Ready: true, StopPending: true,
+	}}
+	if err := worker.recordPendingControlProvider(ctx, *claim, ghost, native); err != nil {
+		t.Fatal(err)
+	}
+	assertAdmission(ghost, "held")
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, downloadCancellationPending, downloadCancellationMessage, clock.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.RecoverOfflineStops(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertAdmission(ghost, "held")
+	enqueue(models.DownloadTask{ID: "over-capacity-115", Phase: models.DownloadTaskStatusQueued}, "", strings.Repeat("6", 40))
+	if next, err := queue.Claim([]string{"download"}); err != nil || next != nil {
+		t.Fatalf("confirmed acquisition bypassed 115 capacity: %+v %v", next, err)
+	}
+}
+
+type preparationControlFixture struct {
+	*stubDownloadClient
+	cleaned []string
+}
+
+func (c *preparationControlFixture) AbandonPreparation(_ context.Context, request downloadpkg.SubmitRequest, deleteData bool) (bool, error) {
+	if request.Tag == "" {
+		return false, errors.New("missing original workspace tag")
+	}
+	if deleteData {
+		c.cleaned = append(c.cleaned, request.Tag)
+	}
+	return true, nil
+}
+
+func TestPreparationCancellationReclaimsCapacityAndSourceCleanupUsesControlLease(t *testing.T) {
+	downloads, downloaders, queue, actor, stub := downloadFixture(t)
+	actor.Permissions[authz.PermissionJobsControlOwn] = struct{}{}
+	clock := queue.clock.(*fakeQueueClock)
+	client := &preparationControlFixture{stubDownloadClient: stub}
+	if err := downloaders.registry.Register(models.DownloaderTypeFake, downloadpkg.Capabilities{Cancel: true}, func(downloadpkg.Config) (downloadpkg.Client, error) { return client, nil }); err != nil {
+		t.Fatal(err)
+	}
+	provider := models.Downloader{ID: "preparation-provider", Name: "Preparation", NameNormalized: "preparation", Type: models.DownloaderTypeFake, Enabled: true, MaxConcurrentDownloads: 2}
+	if err := queue.db.Create(&provider).Error; err != nil {
+		t.Fatal(err)
+	}
+	create := func(id, phase, status, kind string, held bool) models.DownloadTask {
+		t.Helper()
+		task := models.DownloadTask{ID: id, OwnerID: actor.User.ID, DownloaderID: &provider.ID, ProviderType: provider.Type, ProviderTag: "omc-" + id, DisplayName: id, Phase: phase, LastErrorCode: "downloader_unavailable", LastErrorMessage: downloadFailureMessage("downloader_unavailable", true)}
+		source, err := json.Marshal(downloadSourceEnvelope{Kind: kind, URL: "https://115.com/s/original"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task.SourceCiphertext, err = downloads.credentials.Encrypt(downloadSourcePurpose(id), string(source))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = queue.EnqueueWith(EnqueueJobInput{OwnerID: actor.User.ID, JobType: "download", DisplayName: id, Payload: downloadJobPayload{DownloadTaskID: id}}, func(tx *gorm.DB, job models.Job) error {
+			task.JobID = job.ID
+			return tx.Create(&task).Error
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := queue.db.Model(&models.Job{}).Where("id = ?", task.JobID).Update("status", status).Error; err != nil {
+			t.Fatal(err)
+		}
+		if held {
+			if err := queue.db.Create(&models.DownloadAdmission{AcquisitionKey: downloadAcquisitionKey(task), DownloaderID: provider.ID, TaskID: id, State: "held", CreatedAt: clock.Now(), UpdatedAt: clock.Now()}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		return task
+	}
+	share := create("cancelled-share-preparation", models.DownloadTaskStatusSubmitting, models.JobStatusFailed, downloadpkg.SourcePan115Share, true)
+	seed := create("cancelled-seed-preparation", models.DownloadTaskStatusSubmitting, models.JobStatusRetryWait, downloadpkg.SourceTorrent, true)
+	fresh := create("new-distinct-download", models.DownloadTaskStatusQueued, models.JobStatusQueued, downloadpkg.SourceURL, false)
+	for _, task := range []models.DownloadTask{share, seed} {
+		if err := downloads.CancelPipeline(context.Background(), actor, task.ID, RequestContext{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := queue.db.Model(&models.Job{}).Where("id = ?", task.JobID).Updates(map[string]any{"status": models.JobStatusRetryWait, "next_attempt_at": clock.Now().Add(time.Minute)}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if claim, err := queue.Claim([]string{"download"}); err != nil || claim != nil {
+		t.Fatalf("old cancellation holds not reproduced: %+v %v", claim, err)
+	}
+	worker := NewDownloadWorker(downloads)
+	if err := worker.RecoverOfflineStops(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := queue.Claim([]string{"download"})
+	if err != nil || claim == nil || claim.Job.ID != fresh.JobID {
+		t.Fatalf("cancelled preparation blocked new acquisition: %+v %v", claim, err)
+	}
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", clock.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = clock.Now().Add(2 * time.Minute)
+	if err := queue.PromoteDueRetries(); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < 2; n++ {
+		claim, err = queue.Claim([]string{"download"})
+		if err != nil || claim == nil {
+			t.Fatalf("control claim=%+v %v", claim, err)
+		}
+		result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+		if result.RetryAt != nil || result.ErrorCode != "" {
+			t.Fatalf("preparation kept looping: %+v", result)
+		}
+		if err := queue.Complete(claim.Job.ID, claim.LeaseToken); err != nil {
+			t.Fatal(err)
+		}
+		var job models.Job
+		if err := queue.db.First(&job, "id = ?", claim.Job.ID).Error; err != nil || job.Status != models.JobStatusCancelled || job.NextAttemptAt != nil {
+			t.Fatalf("control did not terminate: %+v %v", job, err)
+		}
+	}
+	if client.reconciles != 0 || client.submits != 0 || client.cancelled {
+		t.Fatalf("preparation touched native task: reconciles=%d submits=%d cancel=%v", client.reconciles, client.submits, client.cancelled)
+	}
+	// A removed downloader config does not change the original share's lack of
+	// native dispatch. Its cancellation must still reach a terminal state.
+	orphan := create("share-with-removed-config", models.DownloadTaskStatusSubmitting, models.JobStatusFailed, downloadpkg.SourcePan115Share, false)
+	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", orphan.ID).Updates(map[string]any{"downloader_id": nil, "provider_type": models.DownloaderTypePan115Offline}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := downloads.CancelPipeline(context.Background(), actor, orphan.ID, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil || claim.Job.ID != orphan.JobID {
+		t.Fatalf("removed-config control claim=%+v %v", claim, err)
+	}
+	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if result.RetryAt != nil || result.ErrorCode != "" {
+		t.Fatalf("removed config kept unsubmitted share pending: %+v", result)
+	}
+	if err := queue.Complete(claim.Job.ID, claim.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := create("failed-owned-preparation", models.DownloadTaskStatusFailed, models.JobStatusFailed, downloadpkg.SourcePan115Share, true)
+	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", cleanup.ID).Update("last_error_code", "downloader_preparation_failed").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := downloads.Delete(context.Background(), actor, cleanup.ID, true, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	// A repeated record-only request cannot silently clear a previously accepted
+	// cleanup intent or claim that its files will be retained.
+	if err := downloads.Delete(context.Background(), actor, cleanup.ID, false, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	var cleanupJob models.Job
+	if err := queue.db.First(&cleanupJob, "id = ?", cleanup.JobID).Error; err != nil || !downloadControlDeletesData(cleanupJob.PayloadJSON) || strings.Contains(cleanupJob.LastErrorMessage, "源文件保留") {
+		t.Fatalf("cleanup intent/message lost: %+v %v", cleanupJob, err)
+	}
+	if len(client.cleaned) != 0 {
+		t.Fatal("HTTP deletion cleaned source outside a control lease")
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil || claim.Job.ID != cleanup.JobID {
+		t.Fatalf("source cleanup was blocked by acquisition capacity: %+v %v", claim, err)
+	}
+	result = worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if result.RetryAt != nil || result.ErrorCode != "" {
+		t.Fatalf("source cleanup failed: %+v", result)
+	}
+	if err := queue.Complete(claim.Job.ID, claim.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.cleaned) != 1 || client.cleaned[0] != cleanup.ProviderTag {
+		t.Fatalf("source cleanup scope=%v", client.cleaned)
+	}
+	var stored models.DownloadTask
+	if err := queue.db.First(&stored, "id = ?", cleanup.ID).Error; err != nil || stored.HistoryClearedAt == nil || stored.LastErrorCode != "" {
+		t.Fatalf("cleanup receipt/display state=%+v %v", stored, err)
+	}
+}
+
+func TestDownloadRetryExhaustionFinalizesDomainAndPreservesPreparationEvidence(t *testing.T) {
+	downloads, _, queue, actor, _ := downloadFixture(t)
+	clock := queue.clock.(*fakeQueueClock)
+	if err := queue.db.Model(&models.QueuePolicy{}).Where("job_type = ?", "download").Update("max_attempts", 2).Error; err != nil {
+		t.Fatal(err)
+	}
+	provider := models.Downloader{ID: "bounded-preparation-provider", OwnerID: actor.User.ID, Name: "Preparation", NameNormalized: "bounded-preparation", Type: models.DownloaderTypeFake, Enabled: true, MaxConcurrentDownloads: 2}
+	if err := queue.db.Create(&provider).Error; err != nil {
+		t.Fatal(err)
+	}
+	task := models.DownloadTask{ID: "bounded-preparation", OwnerID: actor.User.ID, DownloaderID: &provider.ID, ProviderType: provider.Type, DisplayName: "Bounded preparation", Phase: models.DownloadTaskStatusSubmitting, LastErrorCode: "downloader_preparation_failed"}
+	_, err := queue.EnqueueWith(EnqueueJobInput{OwnerID: actor.User.ID, JobType: "download", DisplayName: task.DisplayName, Payload: downloadJobPayload{DownloadTaskID: task.ID}}, func(tx *gorm.DB, job models.Job) error {
+		task.JobID = job.ID
+		return tx.Create(&task).Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < 2; n++ {
+		claim, err := queue.Claim([]string{"download"})
+		if err != nil || claim == nil {
+			t.Fatalf("claim=%+v %v", claim, err)
+		}
+		if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "downloader_preparation_failed", downloadFailureMessage("downloader_preparation_failed", true), clock.Now().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		clock.now = clock.Now().Add(time.Minute)
+		if err := queue.PromoteDueRetries(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var job models.Job
+	if err := queue.db.First(&job, "id = ?", task.JobID).Error; err != nil || job.Status != models.JobStatusFailed || job.FailureRetryCount != 2 || job.NextAttemptAt != nil {
+		t.Fatalf("preparation retries not bounded: %+v %v", job, err)
+	}
+	if err := queue.db.First(&task, "id = ?", task.ID).Error; err != nil || task.Phase != models.DownloadTaskStatusFailed || task.FinishedAt == nil || task.LastErrorMessage != job.LastErrorMessage || task.OfflineStartedAt != nil || task.OfflineSettledAt != nil {
+		t.Fatalf("terminal preparation projection=%+v %v", task, err)
+	}
+	if next, err := queue.Claim([]string{"download"}); err != nil || next != nil {
+		t.Fatalf("failed preparation claimed again: %+v %v", next, err)
+	}
+	// Older failed Jobs with stale submitting snapshots have the same read model.
+	task.Phase, task.LastErrorCode, task.LastErrorMessage = models.DownloadTaskStatusSubmitting, "downloader_unavailable", downloadFailureMessage("downloader_unavailable", true)
+	if err := queue.db.Save(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err := downloads.ListScoped(actor, DownloadListScopeActive, 10)
+	if err != nil || len(rows) != 1 || rows[0].Phase != models.DownloadTaskStatusFailed || rows[0].AcquisitionState != "" {
+		t.Fatalf("legacy failed projection=%+v %v", rows, err)
+	}
+	if summary := downloadTaskSummary(task, models.JobStatusFailed); summary.LastErrorMessage != downloadFailureMessage("downloader_unavailable", false) {
+		t.Fatalf("legacy terminal message still promises retries: %q", summary.LastErrorMessage)
+	}
+}
+
+func TestCloudOfflineDeadlineHistoryAndRequiredGoalLifecycle(t *testing.T) {
+	downloads, downloaders, queue, actor, _ := downloadFixture(t)
+	clock := queue.clock.(*fakeQueueClock)
+	state := &offlineLifecycleFixtureState{clock: clock, starts: map[string]time.Time{}, ids: map[string]string{}}
+	const providerType = models.DownloaderTypeFake
+	if err := downloaders.registry.Register(providerType, downloadpkg.Capabilities{NativeOffline: true, Cancel: true}, func(config downloadpkg.Config) (downloadpkg.Client, error) {
+		return &offlineLifecycleFixtureClient{state: state, namespace: config.OfflineAccountNamespace}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	connection := models.Connection{Name: "offline scope", NameNormalized: "offline-scope", Provider: "fixture-cloud", AccountID: "account-a", Enabled: true}
+	if err := queue.db.Create(&connection).Error; err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	storage := models.Storage{Name: "offline source", NameNormalized: "offline-source", Type: models.StorageTypeLocal, RootPath: root, RootPathNormalized: strings.ToLower(root), ConnectionID: &connection.ID, Enabled: true, Capabilities: "{}"}
+	if err := queue.db.Create(&storage).Error; err != nil {
+		t.Fatal(err)
+	}
+	configureDownloadStaging(t, queue, storage.ID)
+	downloader := models.Downloader{ID: "offline-fixture", OwnerID: actor.User.ID, Name: "cloud", NameNormalized: "cloud", Type: providerType, Enabled: true, StorageID: &storage.ID, ProviderDirectoryID: "owned", CapabilitiesJSON: `{"native_offline":true}`, MaxConcurrentDownloads: 2}
+	if err := queue.db.Create(&downloader).Error; err != nil {
+		t.Fatal(err)
+	}
+	plan := downloadpkg.OfflineRequiredPlan{Version: 1, RootName: "Feature", MultiFile: true, Files: []downloadpkg.OfflineRequiredFile{{RelativePath: "Feature.mkv", Size: 20 << 20}}}
+	input := SubmitDownloadInput{DownloaderID: downloader.ID, DisplayName: "Feature", Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https://tracker-a.invalid", offlineRequired: &plan}}
+	site := models.Site{Name: "Verified BT", NameNormalized: "verified-bt", Kind: "nyaa", BaseURL: "https://nyaa.si", Enabled: true, Revision: 1}
+	if err := queue.db.Create(&site).Error; err != nil {
+		t.Fatal(err)
+	}
+	actor.Permissions[authz.PermissionDiscoveryRead] = struct{}{}
+	persistFixtureAuthority(t, queue.db, actor)
+	publicIntake := SiteDownloadInput{ResultToken: strings.Repeat("r", 43), ContentMode: "all", DownloaderID: downloader.ID}
+	input.SourceSiteID = site.ID
+	input.offlineIntakeDigest = offlineSiteIntakeDigest(publicIntake)
+
+	created, err := downloads.Submit(context.Background(), actor, input, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := queue.Claim([]string{"download"})
+	if err != nil || claim == nil {
+		t.Fatalf("claim=%+v %v", claim, err)
+	}
+	worker := NewDownloadWorker(downloads)
+	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if result.RetryAt == nil || result.ErrorCode != "" {
+		t.Fatalf("first observation=%+v", result)
+	}
+	var original models.DownloadTask
+	if err := queue.db.First(&original, "id = ?", created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if original.OfflineStartedAt == nil || original.OfflineDeadlineAt == nil || original.OfflineDeadlineAt.Sub(*original.OfflineStartedAt) != 30*time.Minute || original.OfflineStartProvenance != "dispatch" {
+		t.Fatalf("clock=%+v", original)
+	}
+	start, deadline := *original.OfflineStartedAt, *original.OfflineDeadlineAt
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", *result.RetryAt); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = start.Add(12 * time.Minute)
+	if err := queue.PromoteDueRetries(); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil {
+		t.Fatal(err)
+	}
+	// A new worker instance continues the same operation, clock and failure budget.
+	worker = NewDownloadWorker(downloads)
+	result = worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if result.RetryAt == nil || result.ErrorCode != "" {
+		t.Fatalf("continued observation=%+v", result)
+	}
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", *result.RetryAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.First(&original, "id = ?", created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !original.OfflineStartedAt.Equal(start) || !original.OfflineDeadlineAt.Equal(deadline) || state.writes != 1 {
+		t.Fatal("observation renewed or resubmitted original acquisition")
+	}
+	clock.now = deadline
+	if err := worker.ExpireOfflineDeadlines(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.First(&original, "id = ?", created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if original.Phase != models.DownloadTaskStatusCancelled || original.LastErrorCode != CodeOfflineDeadlineExceeded || !original.OfflineStopPending || original.ProviderTaskID == "" {
+		t.Fatalf("timeout=%+v", original)
+	}
+	var failures []models.OfflineFailure
+	if err := queue.db.Find(&failures).Error; err != nil || len(failures) != 1 {
+		t.Fatalf("history=%+v %v", failures, err)
+	}
+	// Clearing the display remains available while the physical stop is unknown.
+	state.stopErr = errors.New("unconfirmed original stop")
+	if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil {
+		t.Fatal(err)
+	}
+	result = worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if result.RetryAt == nil || result.ErrorCode != downloadCancellationPending {
+		t.Fatalf("pending stop=%+v", result)
+	}
+	if err := queue.RetryLater(claim.Job.ID, claim.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt); err != nil {
+		t.Fatal(err)
+	}
+	var admission models.DownloadAdmission
+	if err := queue.db.First(&admission, "acquisition_key = ?", "task:"+created.ID).Error; err != nil || admission.State != "held" {
+		t.Fatal("unknown stop freed acquisition")
+	}
+	state.stopErr = nil
+	clock.now = clock.now.Add(2 * time.Minute)
+	if err := queue.PromoteDueRetries(); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim([]string{"download"})
+	if err != nil || claim == nil {
+		t.Fatal(err)
+	}
+	result = worker.Run(context.Background(), workerRuntime{queue: queue, job: *claim}, *claim)
+	if result.ErrorCode != "" || result.RetryAt != nil {
+		t.Fatalf("settled stop=%+v", result)
+	}
+	if err := queue.Complete(claim.Job.ID, claim.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.First(&original, "id = ?", created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if original.LastErrorCode != CodeOfflineDeadlineExceeded || original.OfflineStopPending || original.HistoryClearedAt == nil || state.writes != 1 {
+		t.Fatalf("stop lost timeout or replayed write: %+v", original)
+	}
+	if err := downloads.deleteLocalRecord(original.ID, original.JobID, &actor.User.ID, "download.delete", "confirmed_keep_output", RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	// Reopened SQLite keeps policy history after physical display-row deletion.
+	var dbFiles []struct{ File string }
+	if err := queue.db.Raw("PRAGMA database_list").Scan(&dbFiles).Error; err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := database.Open(dbFiles[0].File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, _ := reopened.DB()
+	defer sqlDB.Close()
+	newQueue := NewQueueService(reopened, NewAuditService(reopened))
+	newQueue.SetClock(clock)
+	newDownloaders := NewDownloaderService(reopened, NewAuditService(reopened), downloads.credentials, downloaders.registry)
+	restarted := NewDownloadService(reopened, NewAuditService(reopened), downloads.credentials, newDownloaders, NewDownloadSettingsService(reopened, NewAuditService(reopened)), newQueue, zerolog.Nop())
+	// This scope has two older failures before the revision the user confirms.
+	olderFailure := failures[0]
+	olderFailure.ID, olderFailure.TaskID = 0, "older-offline-timeout"
+	if err := reopened.Create(&olderFailure).Error; err != nil {
+		t.Fatal(err)
+	}
+	confirmedFailure := olderFailure
+	confirmedFailure.ID, confirmedFailure.TaskID = 0, "confirmed-offline-timeout"
+	if err := reopened.Create(&confirmedFailure).Error; err != nil {
+		t.Fatal(err)
+	}
+	input.Source.URL = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&tr=https://different.invalid"
+	_, err = restarted.Submit(context.Background(), actor, input, RequestContext{})
+	var warning *AppError
+	if !errors.As(err, &warning) || warning.Code != CodeOfflineConfirmationRequired || warning.OfflineFailureWarning == nil {
+		t.Fatalf("missing scoped warning: %v", err)
+	}
+	token := warning.OfflineFailureWarning.ConfirmationToken
+	changed := input
+	changed.Priority = 1
+	changed.OfflineFailureOverrideToken = token
+	if _, err := restarted.Submit(context.Background(), actor, changed, RequestContext{}); ErrorCode(err) != CodeConflict {
+		t.Fatalf("changed request reused confirmation: %v", err)
+	}
+	automatic := input
+	automatic.FollowSubscriptionID = "follow-fixture"
+	automatic.FollowResourceFingerprint = strings.Repeat("a", 64)
+	if _, err := restarted.Submit(context.Background(), actor, automatic, RequestContext{}); ErrorCode(err) != CodeOfflineConfirmationRequired {
+		t.Fatalf("automatic intake bypassed history: %v", err)
+	}
+	input.OfflineFailureOverrideToken = token
+	accepted, err := restarted.Submit(context.Background(), actor, input, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := restarted.Submit(context.Background(), actor, input, RequestContext{})
+	if err != nil || replayed.ID != accepted.ID {
+		t.Fatalf("confirmation replay=%+v %v", replayed, err)
+	}
+	// A consumed/missing Site claim is never restored for a lost HTTP reply.
+	sites := &SiteService{db: reopened, downloads: restarted}
+	publicIntake.OfflineFailureOverrideToken = token
+	fromSite, err := sites.Download(context.Background(), actor, publicIntake, RequestContext{})
+	if err != nil || fromSite.ID != accepted.ID {
+		t.Fatalf("accepted Site replay=%+v %v", fromSite, err)
+	}
+	changedSite := publicIntake
+	changedSite.ResultToken = strings.Repeat("s", 43)
+	if _, err := sites.Download(context.Background(), actor, changedSite, RequestContext{}); ErrorCode(err) != CodeConflict {
+		t.Fatalf("changed Site request replayed=%v", err)
+	}
+	deny := models.UserAuthorizationRule{UserID: actor.User.ID, PermissionCode: authz.PermissionDiscoveryRead, Effect: models.AuthorizationEffectDeny, ResourceType: models.AuthorizationResourceSite, ResourceID: uintID(site.ID), CreatedBy: actor.User.ID}
+	if err := reopened.Create(&deny).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sites.Download(context.Background(), actor, publicIntake, RequestContext{}); ErrorCode(err) != CodePermissionDenied {
+		t.Fatalf("revoked Site replay=%v", err)
+	}
+	if err := reopened.Delete(&deny).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var jobs int64
+	if err := reopened.Model(&models.DownloadTask{}).Where("id = ?", accepted.ID).Count(&jobs).Error; err != nil || jobs != 1 {
+		t.Fatal("confirmation created duplicates")
+	}
+	// A later failure was not covered by that confirmation and must survive
+	// this attempt's success, while all older same-scope audit rows are retained.
+	newerFailure := confirmedFailure
+	newerFailure.ID, newerFailure.TaskID = 0, "newer-offline-timeout"
+	if err := reopened.Create(&newerFailure).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Required files can finish while extras remain. Their proof ends the timer
+	// before recognition and preserves completed output plus a durable stop receipt.
+	state.ready = false
+	state.stopErr = errors.New("lost stop ack")
+	claim, err = newQueue.Claim([]string{"download"})
+	if err != nil || claim == nil {
+		t.Fatal(err)
+	}
+	result = NewDownloadWorker(restarted).Run(context.Background(), workerRuntime{queue: newQueue, job: *claim}, *claim)
+	if result.RetryAt == nil || result.ErrorCode != "" {
+		t.Fatalf("required observation=%+v", result)
+	}
+	if err := newQueue.RetryLater(claim.Job.ID, claim.LeaseToken, "", "", *result.RetryAt); err != nil {
+		t.Fatal(err)
+	}
+	var due models.DownloadTask
+	if err := reopened.First(&due, "id = ?", accepted.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if due.OfflineHistoryRevision != confirmedFailure.ID {
+		t.Fatalf("confirmed history revision=%d, want %d", due.OfflineHistoryRevision, confirmedFailure.ID)
+	}
+	clock.now = *due.OfflineDeadlineAt
+	state.ready = true
+	originalProviderID := due.ProviderTaskID
+	if err := reopened.Model(&due).Update("provider_task_id", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := NewDownloadWorker(restarted).ExpireOfflineDeadlines(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.First(&due, "id = ?", accepted.ID).Error; err != nil || due.OfflineReadyAt == nil || due.Phase == models.DownloadTaskStatusCancelled || due.ProviderTaskID != originalProviderID {
+		t.Fatalf("fresh ready lost to expiry: %+v %v", due, err)
+	}
+
+	state.stopErr = nil
+	if err := NewDownloadWorker(restarted).RecoverOfflineStops(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !state.removed[due.ProviderTaskID] {
+		t.Fatal("successful keep-output stop did not remove the fixture native task")
+	}
+	// Only the persisted required manifest remains; Get/Manifest now return not-found.
+	if err := newQueue.PromoteDueRetries(); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = newQueue.Claim([]string{"download"})
+	if err != nil || claim == nil {
+		t.Fatal(err)
+	}
+	result = NewDownloadWorker(restarted).Run(context.Background(), workerRuntime{queue: newQueue, job: *claim}, *claim)
+	if result.ErrorCode != "" || result.RetryAt != nil {
+		t.Fatalf("required goal=%+v", result)
+	}
+	var complete models.DownloadTask
+	if err := reopened.First(&complete, "id = ?", accepted.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if complete.OfflineReadyAt == nil || complete.OfflineCompletionMode != downloadpkg.OfflineCompletionRequiredFiles || complete.OfflineStopPending || complete.Phase != models.DownloadTaskStatusCompleted {
+		t.Fatalf("required readiness=%+v", complete)
+	}
+	for _, id := range []uint64{failures[0].ID, olderFailure.ID, confirmedFailure.ID} {
+		var resolved models.OfflineFailure
+		if err := reopened.First(&resolved, "id = ?", id).Error; err != nil || resolved.ResolvedAt == nil {
+			t.Fatalf("successful retry did not retain and settle confirmed history through revision %d: %+v %v", confirmedFailure.ID, resolved, err)
+		}
+	}
+	if err := reopened.First(&newerFailure, "id = ?", newerFailure.ID).Error; err != nil || newerFailure.ResolvedAt != nil {
+		t.Fatalf("successful retry cleared a newer unconfirmed failure: %+v %v", newerFailure, err)
+	}
+	var remainingFailures []models.OfflineFailure
+	if err := offlineFailureQuery(reopened, complete).Find(&remainingFailures).Error; err != nil || len(remainingFailures) != 1 || remainingFailures[0].ID != newerFailure.ID {
+		t.Fatalf("old history resurfaced after success: %+v %v", remainingFailures, err)
+	}
+	if err := newQueue.Complete(claim.Job.ID, claim.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = complete.OfflineDeadlineAt.Add(time.Hour)
+	if err := NewDownloadWorker(restarted).ExpireOfflineDeadlines(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.First(&complete, "id = ?", accepted.ID).Error; err != nil || complete.LastErrorCode == CodeOfflineDeadlineExceeded {
+		t.Fatal("later transport/stop wait renewed cloud timeout")
+	}
+	// Explicit no-task receipt and actual native terminal failure end maintenance
+	// without fake ready or a later timeout history for those outcomes.
+	for n := 0; n < 2; n++ {
+		state.reject, state.terminal = n == 0, n == 1
+		state.ready = false
+		nextInput := input
+		nextInput.OfflineFailureOverrideToken = ""
+		nextInput.Source.URL = "magnet:?xt=urn:btih:" + strings.Repeat(map[int]string{0: "a", 1: "b"}[n], 40)
+		nextInput.Source.offlineRequired = nil
+		next, err := restarted.Submit(context.Background(), actor, nextInput, RequestContext{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextClaim, err := newQueue.Claim([]string{"download"})
+		if err != nil || nextClaim == nil {
+			t.Fatal(err)
+		}
+		failed := NewDownloadWorker(restarted).Run(context.Background(), workerRuntime{queue: newQueue, job: *nextClaim}, *nextClaim)
+		if failed.ErrorCode == "" {
+			t.Fatalf("missing settled failure: %+v", failed)
+		}
+		if err := newQueue.Fail(nextClaim.Job.ID, nextClaim.LeaseToken, failed.ErrorCode, failed.ErrorMessage); err != nil {
+			t.Fatal(err)
+		}
+		var rejected models.DownloadTask
+		if err := reopened.First(&rejected, "id = ?", next.ID).Error; err != nil || rejected.OfflineSettledAt == nil || rejected.OfflineReadyAt != nil {
+			t.Fatalf("terminal evidence=%+v %v", rejected, err)
+		}
+		clock.now = rejected.OfflineDeadlineAt.Add(time.Minute)
+		if err := NewDownloadWorker(restarted).ExpireOfflineDeadlines(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var history int64
+		if err := reopened.Model(&models.OfflineFailure{}).Where("task_id = ?", next.ID).Count(&history).Error; err != nil || history != 0 {
+			t.Fatal("settled no-task/failed operation became timeout history")
+		}
+		if n == 0 {
+			// Explicit user retry creates one distinct acquisition and preserves
+			// the no-task receipt/clock, including Follow and Player backlinks.
+			followID, fingerprint := "no-task-follow", strings.Repeat("e", 64)
+			if err := reopened.Create(&models.FollowSubscription{ID: followID, OwnerID: actor.User.ID, MediaType: "tv", TMDBID: 999, Title: "Feature", Status: models.FollowStatusActive, Revision: 1, LifecycleRevision: 1, ExecutionSnapshotJSON: "{}"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.Model(&rejected).Updates(map[string]any{"follow_subscription_id": followID, "follow_resource_fingerprint": fingerprint}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.Create(&models.FollowEpisodeClaim{SubscriptionID: followID, SeasonNumber: 1, EpisodeNumber: 2, State: "failed", ResourceFingerprint: fingerprint, UpdatedAt: clock.now}).Error; err != nil {
+				t.Fatal(err)
+			}
+			acquisition := models.MediaAcquisition{ID: "no-task-acquisition", OwnerID: actor.User.ID, MediaType: "tv", TMDBID: 999, Stage: "download", Status: models.DownloadTaskStatusFailed, DownloadTaskID: rejected.ID, Revision: 1}
+			if err := reopened.Create(&acquisition).Error; err != nil {
+				t.Fatal(err)
+			}
+			denied := models.UserAuthorizationRule{UserID: actor.User.ID, PermissionCode: authz.PermissionDownloadsCreate, Effect: models.AuthorizationEffectDeny, ResourceType: models.AuthorizationResourceDownloader, ResourceID: downloader.ID, CreatedBy: actor.User.ID}
+			if err := reopened.Create(&denied).Error; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newQueue.Control(actor, rejected.JobID, "retry", RequestContext{}); ErrorCode(err) != CodePermissionDenied {
+				t.Fatalf("revoked no-task retry=%v", err)
+			}
+			if err := reopened.Delete(&denied).Error; err != nil {
+				t.Fatal(err)
+			}
+			nextJob, err := newQueue.Control(actor, rejected.JobID, "retry", RequestContext{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var replacement models.DownloadTask
+			if err := reopened.First(&replacement, "job_id = ?", nextJob.ID).Error; err != nil || replacement.ID == rejected.ID || replacement.OfflineStartedAt != nil || replacement.OfflineSettledAt != nil || replacement.ProviderTag == rejected.ProviderTag || replacement.SourceCiphertext == rejected.SourceCiphertext {
+				t.Fatalf("no-task retry did not create distinct acquisition: %+v %v", replacement, err)
+			}
+			again, err := newQueue.Control(actor, rejected.JobID, "retry", RequestContext{})
+			if err != nil || again.ID != nextJob.ID {
+				t.Fatalf("no-task retry duplicated=%+v %v", again, err)
+			}
+			var old models.DownloadTask
+			if err := reopened.First(&old, "id = ?", rejected.ID).Error; err != nil || old.OfflineSettledAt == nil || !old.OfflineStartedAt.Equal(*rejected.OfflineStartedAt) || old.ProviderTaskID != rejected.ProviderTaskID || old.Phase != models.DownloadTaskStatusFailed {
+				t.Fatalf("original no-task receipt changed: %+v %v", old, err)
+			}
+			var claim models.FollowEpisodeClaim
+			if err := reopened.First(&claim, "subscription_id = ?", followID).Error; err != nil || claim.DownloadTaskID == nil || *claim.DownloadTaskID != replacement.ID || claim.State != "downloading" {
+				t.Fatalf("retry lost Follow ownership: %+v %v", claim, err)
+			}
+			if err := reopened.First(&acquisition, "id = ?", acquisition.ID).Error; err != nil || acquisition.DownloadTaskID != replacement.ID || acquisition.Status != models.DownloadTaskStatusQueued {
+				t.Fatalf("retry lost acquisition projection: %+v %v", acquisition, err)
+			}
+			if err := restarted.CancelPipeline(context.Background(), actor, replacement.ID, RequestContext{}); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := newQueue.Control(actor, rejected.JobID, "retry", RequestContext{}); ErrorCode(err) != CodeQueueStateConflict {
+			t.Fatalf("accepted terminal failure cloned a fresh clock: %v", err)
+		}
+	}
+
 }
 
 func TestPan115DownloadWaitBroadcastsLifeEventToAllWorkers(t *testing.T) {
@@ -295,49 +1279,6 @@ func TestPan115DownloadWaitMaintainsQueueLeaseBetweenFallbackPolls(t *testing.T)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("fallback poll did not resume the worker")
-	}
-}
-
-func TestDownloadFailureMessage(t *testing.T) {
-	tests := []struct {
-		name      string
-		code      string
-		retryable bool
-		want      string
-	}{
-		{name: "authentication", code: "downloader_auth_failed", want: "下载器认证已失效，请更新连接凭据后重试"},
-		{name: "rate limited", code: "downloader_rate_limited", retryable: true, want: "下载器请求受到限速，任务将延后重试"},
-		{name: "storage unavailable", code: "downloader_storage_unavailable", want: "下载目标目录不存在或已移动，请重新选择目录"},
-		{name: "quota exhausted", code: "downloader_quota_exhausted", want: "115 离线下载配额已耗尽，请检查账号权益后重试"},
-		{name: "response invalid", code: "downloader_response_invalid", want: "下载器返回了无法识别的响应，请重新测试连接"},
-		{name: "category update unsupported", code: "downloader_category_update_unsupported", want: "当前 qBittorrent 版本不支持更新分类目录，请升级后重试"},
-		{name: "category update retryable", code: "downloader_category_update_failed", retryable: true, want: "qBittorrent 分类目录更新暂时失败，任务将自动重试"},
-		{name: "category boundary mismatch", code: "downloader_category_outside_staging", want: "qBittorrent 分类目录与该任务的暂存目录不一致，已阻止下载"},
-		{name: "generic retryable", code: "downloader_unavailable", retryable: true, want: "下载器暂时不可用，任务将自动重试"},
-		{name: "generic terminal", code: "download_failed", want: "下载任务执行失败"},
-	}
-	for _, item := range tests {
-		t.Run(item.name, func(t *testing.T) {
-			if got := downloadFailureMessage(item.code, item.retryable); got != item.want {
-				t.Fatalf("downloadFailureMessage(%q, %t) = %q, want %q", item.code, item.retryable, got, item.want)
-			}
-		})
-	}
-}
-
-func TestTransferEnqueueFailureDoesNotMasqueradeAsDownloaderUnavailable(t *testing.T) {
-	downloads, _, _, _, _ := downloadFixture(t)
-	worker := NewDownloadWorker(downloads)
-	task := models.DownloadTask{ID: "transfer-enqueue-failure", ProviderType: models.DownloaderTypePan115Offline}
-
-	terminal := worker.transferEnqueueFailure(task, appError(CodeTransferMediaUnrecognized, "媒体识别结果不可信", nil))
-	if terminal.ErrorCode != CodeTransferMediaUnrecognized || terminal.ErrorMessage != "媒体识别结果不可信" || terminal.RetryAt != nil {
-		t.Fatalf("terminal=%+v", terminal)
-	}
-
-	retryable := worker.transferEnqueueFailure(task, errors.New("temporary queue write failure"))
-	if retryable.ErrorCode != "transfer_enqueue_failed" || retryable.RetryAt == nil || retryable.ErrorCode == CodeDownloaderUnavailable {
-		t.Fatalf("retryable=%+v", retryable)
 	}
 }
 
@@ -432,7 +1373,7 @@ func configureDownloadStaging(t *testing.T, queue *QueueService, storageID uint)
 }
 
 func TestDownloadTargetRequiresExplicitLibraryAndKeepsSnapshot(t *testing.T) {
-	downloads, downloaders, queue, actor, _ := downloadFixture(t)
+	downloads, downloaders, queue, actor, client := downloadFixture(t)
 	createStorage := func(name, root string, enabled bool) models.Storage {
 		storage := models.Storage{Name: name, NameNormalized: strings.ToLower(name), Type: models.StorageTypeLocal, RootPath: root, RootPathNormalized: strings.ToLower(root), Enabled: true, Capabilities: `{}`}
 		if err := queue.db.Create(&storage).Error; err != nil {
@@ -480,8 +1421,21 @@ func TestDownloadTargetRequiresExplicitLibraryAndKeepsSnapshot(t *testing.T) {
 	manual := createLibrary("Manual third", manualStorage, 3, models.MediaLibraryTransferSymlink, models.MediaLibraryConflictSkip)
 
 	automaticID := uint(0)
-	if _, err := downloads.Submit(context.Background(), actor, SubmitDownloadInput{DownloaderID: provider.ID, MediaLibraryID: &automaticID, Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "magnet:?xt=urn:btih:auto-target"}}, RequestContext{}); ErrorCode(err) != CodeMediaLibraryStorageUnavailable {
+	if _, err := downloads.Submit(context.Background(), actor, SubmitDownloadInput{DownloaderID: provider.ID, MediaLibraryID: &automaticID, Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "magnet:?xt=urn:btih:auto-target"}}, RequestContext{}); ErrorCode(err) != CodePermissionDenied {
 		t.Fatalf("implicit target error=%v", err)
+	}
+	var taskCount, jobCount int64
+	if err := queue.db.Model(&models.DownloadTask{}).Count(&taskCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Job{}).Where("job_type = ?", "download").Count(&jobCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	submits := client.submits
+	client.mu.Unlock()
+	if taskCount != 0 || jobCount != 0 || submits != 0 {
+		t.Fatalf("implicit target selected a library or submitted work: tasks=%d jobs=%d submits=%d", taskCount, jobCount, submits)
 	}
 	selectedID := selected.ID
 	selectedTask, err := downloads.Submit(context.Background(), actor, SubmitDownloadInput{DownloaderID: provider.ID, MediaLibraryID: &selectedID, Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "magnet:?xt=urn:btih:selected-target"}}, RequestContext{})
@@ -616,6 +1570,49 @@ func TestDownloaderCredentialsAndDownloadSourceStayEncrypted(t *testing.T) {
 		t.Fatal("credentials persisted in plaintext")
 	}
 
+	other, err := downloaders.Create(actor, DownloaderInput{Name: "Other receiver", Type: models.DownloaderTypeQBittorrent, BaseURL: "http://other.example.test", Enabled: true}, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := downloaders.Create(actor, DownloaderInput{Name: "Disabled receiver", Type: models.DownloaderTypeQBittorrent, BaseURL: "http://disabled.example.test", Enabled: true}, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Downloader{}).Where("id = ?", disabled.ID).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Downloader{}).Where("id = ?", created.ID).Update("sort_order", 20).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.Model(&models.Downloader{}).Where("id = ?", other.ID).Update("sort_order", 10).Error; err != nil {
+		t.Fatal(err)
+	}
+	ordinary := rolePermissionActor([]string{authz.PermissionDownloadsCreate})
+	ordinary.User = actor.User
+	if _, err := downloaders.List(ordinary); ErrorCode(err) != CodePermissionDenied {
+		t.Fatalf("use account read management: %v", err)
+	}
+	options, err := downloaders.Options(context.Background(), ordinary)
+	if err != nil || len(options) != 2 || options[0].ID != other.ID || options[1].ID != created.ID {
+		t.Fatalf("ordered enabled use options=%+v err=%v", options, err)
+	}
+	encoded, err := json.Marshal(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var safeOptions []map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &safeOptions); err != nil {
+		t.Fatal(err)
+	}
+	for _, option := range safeOptions {
+		if len(option) != 5 || option["id"] == nil || option["name"] == nil || option["type"] == nil || option["capabilities"] == nil || option["execution_location"] == nil {
+			t.Fatalf("unsafe use option fields: %s", encoded)
+		}
+	}
+	if strings.Contains(string(encoded), "example.test") || strings.Contains(string(encoded), "super-secret") || strings.Contains(string(encoded), root) {
+		t.Fatal("use options leaked connection/source configuration")
+	}
+
 	item, err := downloads.Submit(context.Background(), actor, SubmitDownloadInput{DownloaderID: created.ID, DisplayName: "安全测试", Priority: 10, Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "https://tracker.example.test/file?id=1&passkey=pt-secret"}}, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
@@ -659,6 +1656,43 @@ func TestDownloaderCredentialsAndDownloadSourceStayEncrypted(t *testing.T) {
 	}
 	if task.StagingAbsolutePath != root || task.StagingStorageID != nil {
 		t.Fatalf("new task did not snapshot independent staging path: %+v", task)
+	}
+	if err := queue.db.Where("user_id = ? AND permission_code = ?", actor.User.ID, authz.PermissionDownloadsCreate).Delete(&models.UserAuthorizationRule{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	exactRule := models.UserAuthorizationRule{UserID: actor.User.ID, PermissionCode: authz.PermissionDownloadsCreate, Effect: models.AuthorizationEffectAllow, ResourceType: models.AuthorizationResourceDownloader, ResourceID: created.ID, CreatedBy: actor.User.ID}
+	if err := queue.db.Create(&exactRule).Error; err != nil {
+		t.Fatal(err)
+	}
+	exact, err := NewAuthorizationService(queue.db).Resolve(actor.User.ID)
+	if err != nil || exact.Can(authz.PermissionDownloadsCreate) {
+		t.Fatalf("exact-only authority=%+v err=%v", exact, err)
+	}
+	options, err = downloaders.Options(context.Background(), exact)
+	if err != nil || len(options) != 1 || options[0].ID != created.ID {
+		t.Fatalf("exact-only options=%+v err=%v", options, err)
+	}
+	if _, err := downloads.PreviewRoutes(context.Background(), exact, DownloadRoutePreviewInput{DownloaderID: created.ID, SourceKind: "url"}); err != nil {
+		t.Fatalf("exact-only preview=%v", err)
+	}
+	input := SubmitDownloadInput{DownloaderID: created.ID, Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "https://source.example.test/exact"}}
+	if _, err := downloads.Submit(context.Background(), exact, input, RequestContext{}); err != nil {
+		t.Fatalf("exact-only submission=%v", err)
+	}
+	input.DownloaderID = other.ID
+	if _, err := downloads.Submit(context.Background(), exact, input, RequestContext{}); ErrorCode(err) != CodePermissionDenied {
+		t.Fatalf("exact grant admitted another downloader: %v", err)
+	}
+	if _, err := downloads.PreviewRoutes(context.Background(), exact, DownloadRoutePreviewInput{DownloaderID: other.ID, SourceKind: "url"}); ErrorCode(err) != CodePermissionDenied {
+		t.Fatalf("exact grant previewed another downloader: %v", err)
+	}
+	exact.ResourceRules = append(exact.ResourceRules, AuthorizationRule{PermissionCode: authz.PermissionDownloadsCreate, Effect: models.AuthorizationEffectDeny, ResourceType: models.AuthorizationResourceDownloader, ResourceID: created.ID})
+	if options, err := downloaders.Options(context.Background(), exact); err != nil || len(options) != 0 {
+		t.Fatalf("resource deny options=%+v err=%v", options, err)
+	}
+	exact.DeniedPermissions = map[string]struct{}{authz.PermissionDownloadsCreate: {}}
+	if _, err := downloaders.Options(context.Background(), exact); ErrorCode(err) != CodePermissionDenied {
+		t.Fatalf("global deny options=%v", err)
 	}
 }
 
@@ -903,7 +1937,7 @@ func TestDeleteTerminalDownloadWithoutProviderIdentityIsSafeByDefaultAndDestruct
 	}
 }
 
-func TestDeleteTerminalDownloadRetainsLocalRecordWhenProviderCleanupCannotBeConfirmed(t *testing.T) {
+func TestDeleteTerminalDownloadHidesRecordAndRetainsPrivateCleanupWhenProviderUnavailable(t *testing.T) {
 	downloads, downloaders, queue, actor, client := downloadFixture(t)
 	actor.Permissions[authz.PermissionJobsControlOwn] = struct{}{}
 	root := t.TempDir()
@@ -927,8 +1961,12 @@ func TestDeleteTerminalDownloadRetainsLocalRecordWhenProviderCleanupCannotBeConf
 		t.Fatal(err)
 	}
 	client.cancelErr = downloadpkg.Error("downloader_unavailable", true, errors.New("offline"))
-	if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); ErrorCode(err) != CodeDownloaderUnavailable {
-		t.Fatalf("provider failure error=%v", err)
+	if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); err != nil {
+		t.Fatalf("provider outage blocked display removal: %v", err)
+	}
+	visible, total, err := downloads.ListScoped(actor, DownloadListScopeAll, 20)
+	if err != nil || total != 0 || len(visible) != 0 {
+		t.Fatalf("removed record visible: %+v %v", visible, err)
 	}
 	var count int64
 	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", created.ID).Count(&count).Error; err != nil || count != 1 {
@@ -937,8 +1975,8 @@ func TestDeleteTerminalDownloadRetainsLocalRecordWhenProviderCleanupCannotBeConf
 	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", created.ID).Update("downloader_id", nil).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); ErrorCode(err) != CodeDownloaderUnavailable {
-		t.Fatalf("missing downloader reference should retain provider-backed record: %v", err)
+	if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); err != nil {
+		t.Fatalf("repeat removal required a reachable downloader: %v", err)
 	}
 	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", created.ID).Update("downloader_id", provider.ID).Error; err != nil {
 		t.Fatal(err)
@@ -1011,6 +2049,19 @@ func TestDownloaderRejectsAmbiguousCredentialClearAndOversizedConfig(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if created.MaxConcurrentDownloads != 2 {
+		t.Fatalf("default concurrency=%d", created.MaxConcurrentDownloads)
+	}
+	for _, limit := range []int{0, -1, 65} {
+		if _, err := downloaders.Update(actor, created.ID, UpdateDownloaderInput{MaxConcurrentDownloads: &limit}, RequestContext{}); ErrorCode(err) != CodeInvalidRequest {
+			t.Fatalf("invalid limit %d=%v", limit, err)
+		}
+	}
+	limit := 64
+	if changed, err := downloaders.Update(actor, created.ID, UpdateDownloaderInput{MaxConcurrentDownloads: &limit}, RequestContext{}); err != nil || changed.MaxConcurrentDownloads != 64 {
+		t.Fatalf("updated concurrency=%+v %v", changed, err)
+	}
+
 	password := "replacement"
 	if _, err := downloaders.Update(actor, created.ID, UpdateDownloaderInput{Password: &password, ClearPassword: true}, RequestContext{}); ErrorCode(err) != CodeInvalidRequest {
 		t.Fatalf("clear+password error=%v", err)
@@ -1042,7 +2093,7 @@ func TestDownloadWorkerPersistsTelemetryAndCancelRetainsProviderData(t *testing.
 	}
 	worker := NewDownloadWorker(downloads)
 	worker.pollInterval = time.Millisecond
-	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
+	result := finishScheduledDownload(t, worker, queue, claimed)
 	if result.ErrorCode != "" || result.RetryAt != nil {
 		t.Fatalf("result=%+v", result)
 	}
@@ -1154,40 +2205,49 @@ func TestCancelPipelineAfterProviderCompletionRetainsFilesAndReleasesFollowClaim
 
 func TestCancelPipelineCleansUpProviderTaskThatArrivesAfterSubmitRace(t *testing.T) {
 	for _, test := range []struct {
-		name            string
-		cancelErr       error
-		wantResultError string
-		wantTaskError   string
+		name                 string
+		cancelErr, submitErr error
 	}{
-		{name: "provider cancel succeeds"},
-		{name: "provider cancel fails", cancelErr: downloadpkg.Error("downloader_unavailable", true, errors.New("offline")), wantResultError: "downloader_control_failed", wantTaskError: "downloader_control_failed"},
+		{name: "late accepted identity"},
+		{name: "late cleanup retries", cancelErr: downloadpkg.Error("downloader_unavailable", true, nil)},
+		{name: "unknown submission survives restart and removal", submitErr: downloadpkg.Error("downloader_submit_unknown", true, cloudpkg.Error(cloudpkg.CodeMutationUnknown, true, nil))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			downloads, downloaders, queue, actor, client := downloadFixture(t)
+			clock := &fakeQueueClock{now: time.Now().UTC()}
+			queue.SetClock(clock)
 			actor.Permissions[authz.PermissionJobsControlOwn] = struct{}{}
 			root := t.TempDir()
-			storage := models.Storage{Name: "Submit race " + test.name, NameNormalized: "submit race " + test.name, Type: models.StorageTypeLocal, RootPath: root, RootPathNormalized: strings.ToLower(root), Enabled: true, Capabilities: `{}`, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+			storage := models.Storage{Name: "Submit race", NameNormalized: "submit race", Type: models.StorageTypeLocal, RootPath: root, RootPathNormalized: strings.ToLower(root), Enabled: true, Capabilities: `{}`, CreatedAt: clock.now, UpdatedAt: clock.now}
 			if err := queue.db.Create(&storage).Error; err != nil {
 				t.Fatal(err)
 			}
 			configureDownloadStaging(t, queue, storage.ID)
-			provider, err := downloaders.Create(actor, DownloaderInput{Name: "Submit race qBit " + test.name, Type: models.DownloaderTypeQBittorrent, BaseURL: "http://qbit.example.test", Enabled: true}, RequestContext{})
+			provider, err := downloaders.Create(actor, DownloaderInput{Name: "Submit race qBit", Type: models.DownloaderTypeQBittorrent, BaseURL: "http://qbit.example.test", Enabled: true}, RequestContext{})
 			if err != nil {
+				t.Fatal(err)
+			}
+			subscription := models.FollowSubscription{ID: "pending-submit-follow", OwnerID: actor.User.ID, MediaType: "tv", TMDBID: 1, Title: "Pending submit", Status: models.FollowStatusActive, Revision: 1, LifecycleRevision: 1, ExecutionSnapshotJSON: `{}`, CreatedAt: clock.now, UpdatedAt: clock.now}
+			if err := queue.db.Create(&subscription).Error; err != nil {
 				t.Fatal(err)
 			}
 			created, err := downloads.Submit(context.Background(), actor, SubmitDownloadInput{DownloaderID: provider.ID, DisplayName: "Submit race", Source: DownloadSourceInput{Kind: downloadpkg.SourceURL, URL: "magnet:?xt=urn:btih:submit-race"}}, RequestContext{})
 			if err != nil {
 				t.Fatal(err)
 			}
+			claim := models.FollowEpisodeClaim{SubscriptionID: subscription.ID, SeasonNumber: 1, EpisodeNumber: 2, State: "downloading", DownloadTaskID: &created.ID, ResourceFingerprint: "pending-resource", UpdatedAt: clock.now}
+			if err := queue.db.Create(&claim).Error; err != nil {
+				t.Fatal(err)
+			}
 			claimed, err := queue.Claim([]string{"download"})
 			if err != nil || claimed == nil {
 				t.Fatalf("claim=%+v err=%v", claimed, err)
 			}
-			submitSeen := make(chan struct{}, 1)
-			submitWait := make(chan struct{})
-			client.submitSeen = submitSeen
-			client.submitWait = submitWait
-			client.cancelErr = test.cancelErr
+			submitSeen, submitWait := make(chan struct{}, 1), make(chan struct{})
+			client.submitSeen, client.submitWait, client.cancelErr, client.submitErr = submitSeen, submitWait, test.cancelErr, test.submitErr
+			var release sync.Once
+			unblock := func() { release.Do(func() { close(submitWait) }) }
+			defer unblock()
 			worker := NewDownloadWorker(downloads)
 			resultCh := make(chan WorkerResult, 1)
 			go func() {
@@ -1196,28 +2256,130 @@ func TestCancelPipelineCleansUpProviderTaskThatArrivesAfterSubmitRace(t *testing
 			select {
 			case <-submitSeen:
 			case <-time.After(2 * time.Second):
-				t.Fatal("provider submit did not start")
+				t.Fatal("submit did not start")
+			}
+			assertHeld := func() {
+				t.Helper()
+				followWorker := NewFollowSearchWorker(NewFollowService(queue.db, queue.audit, queue, nil, nil), nil)
+				remaining, err := followWorker.excludeClaimedDownloads(context.Background(), subscription.ID, map[[2]int]struct{}{{1, 2}: {}})
+				if err != nil || len(remaining) != 0 {
+					t.Fatalf("Follow made an unresolved original episode eligible again: %+v %v", remaining, err)
+				}
+				var held models.FollowEpisodeClaim
+				if err := queue.db.First(&held, "subscription_id=? AND season_number=1 AND episode_number=2", subscription.ID).Error; err != nil || held.DownloadTaskID == nil || *held.DownloadTaskID != created.ID || held.State != "downloading" {
+					t.Fatalf("original reservation lost: %+v %v", held, err)
+				}
+				if !downloads.ControlPending(created.ID) {
+					t.Fatal("accepted cancel did not retain pending cleanup")
+				}
 			}
 			if err := downloads.CancelPipeline(context.Background(), actor, created.ID, RequestContext{}); err != nil {
 				t.Fatal(err)
 			}
-			close(submitWait)
+			if _, err := queue.Control(actor, created.JobID, "cancel", RequestContext{}); err != nil {
+				t.Fatal("repeat queue cancellation", err)
+			}
+			assertHeld()
+			history, _, err := downloads.ListScoped(actor, DownloadListScopeHistory, 20)
+			if err != nil || len(history) != 1 || !history[0].ControlPending || history[0].Phase != models.DownloadTaskStatusCancelled {
+				t.Fatalf("cancelled pending history=%+v err=%v", history, err)
+			}
+			restricted := actor
+			restricted.ResourceAccessPolicies = map[string]ResourceAccessPolicy{models.ResourceAccessScopeDownloaderUse: {Mode: models.ResourceAccessModeAllowlist}}
+			history, _, err = downloads.ListScoped(restricted, DownloadListScopeHistory, 20)
+			if err != nil || len(history) != 1 || !history[0].ControlPending || history[0].DownloaderID != nil {
+				t.Fatalf("restricted pending lifecycle was lost or exposed provider details: %+v %v", history, err)
+			}
+			if test.submitErr != nil {
+				if err := downloads.Delete(context.Background(), actor, created.ID, true, RequestContext{}); ErrorCode(err) != "downloader_submission_unconfirmed" {
+					t.Fatal("unknown deletion may delete files", err)
+				}
+				if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := downloads.Delete(context.Background(), actor, created.ID, false, RequestContext{}); err != nil {
+					t.Fatal("repeat record removal", err)
+				}
+				rows, total, err := downloads.ListScoped(actor, DownloadListScopeAll, 20)
+				if err != nil || total != 0 || len(rows) != 0 {
+					t.Fatalf("hidden record visible: %+v %v", rows, err)
+				}
+				if _, err := queue.Get(actor, created.JobID); err == nil {
+					t.Fatal("private reconcile job exposed")
+				}
+				assertHeld()
+			}
+			unblock()
 			result := <-resultCh
-			if result.ErrorCode != test.wantResultError {
-				t.Fatalf("worker result=%+v", result)
+			if result.RetryAt != nil {
+				err = queue.RetryLater(claimed.Job.ID, claimed.LeaseToken, result.ErrorCode, result.ErrorMessage, *result.RetryAt)
+			} else if result.ErrorCode != "" {
+				err = queue.Fail(claimed.Job.ID, claimed.LeaseToken, result.ErrorCode, result.ErrorMessage)
+			} else {
+				err = queue.Complete(claimed.Job.ID, claimed.LeaseToken)
 			}
-			client.mu.Lock()
-			cancelled, deleteData := client.cancelled, client.deleteData
-			client.mu.Unlock()
-			if !cancelled || deleteData {
-				t.Fatalf("late provider cleanup cancelled=%v deleteData=%v", cancelled, deleteData)
-			}
-			var task models.DownloadTask
-			if err := queue.db.First(&task, "id = ?", created.ID).Error; err != nil {
+			if err != nil {
 				t.Fatal(err)
 			}
-			if task.Phase != models.DownloadTaskStatusCancelled || task.ProviderTaskID != "provider-hash" || task.LastErrorCode != test.wantTaskError {
-				t.Fatalf("task=%+v", task)
+			if test.cancelErr != nil || test.submitErr != nil {
+				assertHeld()
+				client.mu.Lock()
+				client.cancelErr = nil
+				client.reconcileErr = downloadpkg.Error("downloader_submission_unconfirmed", true, nil)
+				client.mu.Unlock()
+				// Restarted workers only query the original source. More than the
+				// ordinary failure budget must neither Submit nor release its claim.
+				rounds := 1
+				if test.submitErr != nil {
+					rounds = 5
+				}
+				for n := 0; n < rounds; n++ {
+					clock.now = clock.now.Add(2 * time.Minute)
+					if err := queue.PromoteDueRetries(); err != nil {
+						t.Fatal(err)
+					}
+					next, err := queue.Claim([]string{"download"})
+					if err != nil || next == nil {
+						t.Fatalf("private recovery not scheduled: %+v %v", next, err)
+					}
+					if n == rounds-1 {
+						client.mu.Lock()
+						client.reconcileErr = nil
+						client.mu.Unlock()
+					}
+					restarted := NewDownloadWorker(downloads)
+					recovered := restarted.Run(context.Background(), workerRuntime{queue: queue, job: *next}, *next)
+					if recovered.RetryAt != nil {
+						err = queue.RetryLater(next.Job.ID, next.LeaseToken, recovered.ErrorCode, recovered.ErrorMessage, *recovered.RetryAt)
+					} else if recovered.ErrorCode == "" {
+						err = queue.Complete(next.Job.ID, next.LeaseToken)
+					} else {
+						t.Fatalf("unexpected recovery %+v", recovered)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if n < rounds-1 {
+						assertHeld()
+					}
+				}
+			}
+			client.mu.Lock()
+			cancelled, deleteData, submits := client.cancelled, client.deleteData, client.submits
+			client.mu.Unlock()
+			if !cancelled || deleteData || submits != 1 {
+				t.Fatalf("cleanup cancelled=%v deleteData=%v submissions=%d", cancelled, deleteData, submits)
+			}
+			var task models.DownloadTask
+			if err := queue.db.First(&task, "id=?", created.ID).Error; err != nil || task.Phase != models.DownloadTaskStatusCancelled || task.ProviderTaskID != "provider-hash" || task.LastErrorCode != "" {
+				t.Fatalf("cancelled task=%+v err=%v", task, err)
+			}
+			if err := queue.db.First(&claim, "subscription_id=? AND season_number=1 AND episode_number=2", subscription.ID).Error; err != nil || claim.State != "failed" || claim.DownloadTaskID != nil {
+				t.Fatalf("settled claim=%+v err=%v", claim, err)
+			}
+			var job models.Job
+			if err := queue.db.First(&job, "id=?", created.JobID).Error; err != nil || job.Status != models.JobStatusCancelled || job.FailureRetryCount != 0 {
+				t.Fatalf("cleanup job=%+v err=%v", job, err)
 			}
 		})
 	}
@@ -1449,6 +2611,8 @@ func TestTorrentSourceValidation(t *testing.T) {
 
 func TestDownloadWorkerReconcilesExistingProviderTaskWithoutResubmit(t *testing.T) {
 	downloads, downloaders, queue, actor, client := downloadFixture(t)
+	var businessLog bytes.Buffer
+	downloads.log = zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger()
 	root := t.TempDir()
 	storage := models.Storage{Name: "Staging", NameNormalized: "staging", Type: models.StorageTypeLocal, RootPath: root, RootPathNormalized: strings.ToLower(root), Enabled: true, Capabilities: `{}`, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
 	if err := queue.db.Create(&storage).Error; err != nil {
@@ -1463,17 +2627,33 @@ func TestDownloadWorkerReconcilesExistingProviderTaskWithoutResubmit(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", created.ID).Updates(map[string]any{"provider_task_id": "provider-hash", "phase": models.DownloadTaskStatusDownloading}).Error; err != nil {
-		t.Fatal(err)
-	}
-	client.mu.Lock()
-	client.gets, client.submits = 1, 0 // next provider sample is completed
-	client.mu.Unlock()
 	claimed, err := queue.Claim([]string{"download"})
 	if err != nil || claimed == nil {
 		t.Fatalf("claim=%+v err=%v", claimed, err)
 	}
 	worker := NewDownloadWorker(downloads)
+	client.submitErr = downloadpkg.WithFailureStage(downloadpkg.Error("downloader_unavailable", true, cloudpkg.Error(cloudpkg.CodeUnavailable, true, errors.Join(context.DeadlineExceeded, downloadProviderDiagnosticError{}))), downloadpkg.FailureOfflineSubmission)
+	first := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
+	if first.ErrorCode != "downloader_unavailable" || first.RetryAt == nil || !strings.Contains(first.ErrorMessage, "原离线任务") || !strings.Contains(first.ErrorMessage, "超时") {
+		t.Fatalf("submit failure=%+v", first)
+	}
+	var failed models.DownloadTask
+	if err := queue.db.First(&failed, "id = ?", created.ID).Error; err != nil || failed.ProviderTaskID != "" || failed.LastErrorMessage != first.ErrorMessage || failed.LastSampledAt != nil {
+		t.Fatalf("submit failure reached telemetry or lost diagnostic: %+v err=%v", failed, err)
+	}
+	if !strings.Contains(businessLog.String(), `"event_code":"download.provider_submit_failed"`) || !strings.Contains(businessLog.String(), `"phase":"offline_submission"`) || !strings.Contains(businessLog.String(), `"request_timeout":true`) || strings.Contains(businessLog.String()+first.ErrorMessage, "private-output-id") {
+		t.Fatalf("missing or unsafe submit diagnostic: %s", businessLog.String())
+	}
+	if !strings.Contains(businessLog.String(), `"provider_operation":"reconcile"`) || !strings.Contains(businessLog.String(), `"provider_http_status":200`) || !strings.Contains(businessLog.String(), `"provider_errno":12345`) || !strings.Contains(first.ErrorMessage, "HTTP 200") || !strings.Contains(first.ErrorMessage, "提供方编号 12345") {
+		t.Fatal("known finite provider facts did not survive worker failure persistence")
+	}
+	// A later confirmed original identity resumes telemetry without Submit.
+	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", created.ID).Updates(map[string]any{"provider_task_id": "provider-hash", "phase": models.DownloadTaskStatusDownloading}).Error; err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	client.gets, client.submitErr = 1, nil // next original-task sample is completed
+	client.mu.Unlock()
 	worker.pollInterval = time.Millisecond
 	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
 	if result.ErrorCode != "" || result.RetryAt != nil {
@@ -1482,13 +2662,15 @@ func TestDownloadWorkerReconcilesExistingProviderTaskWithoutResubmit(t *testing.
 	client.mu.Lock()
 	submits := client.submits
 	client.mu.Unlock()
-	if submits != 0 {
+	if submits != 1 {
 		t.Fatalf("restart reconciliation resubmitted provider task %d time(s)", submits)
 	}
 }
 
-func TestDownloadWorkerWaitsForEstablishedQBittorrentWithoutNewAttempt(t *testing.T) {
+func TestDownloadWorkerScheduledReconnectKeepsOriginalAcquisition(t *testing.T) {
 	downloads, downloaders, queue, actor, client := downloadFixture(t)
+	var businessLog bytes.Buffer
+	downloads.log = zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger()
 	root := t.TempDir()
 	storage := models.Storage{Name: "Reconnect staging", NameNormalized: "reconnect staging", Type: models.StorageTypeLocal, RootPath: root, RootPathNormalized: strings.ToLower(root), Enabled: true, Capabilities: `{}`, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
 	if err := queue.db.Create(&storage).Error; err != nil {
@@ -1519,7 +2701,7 @@ func TestDownloadWorkerWaitsForEstablishedQBittorrentWithoutNewAttempt(t *testin
 	worker := NewDownloadWorker(downloads)
 	worker.pollInterval = time.Millisecond
 	worker.reconnectInterval = time.Millisecond
-	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
+	result := finishScheduledDownload(t, worker, queue, claimed)
 	if result.ErrorCode != "" || result.RetryAt != nil {
 		t.Fatalf("result=%+v", result)
 	}
@@ -1541,8 +2723,20 @@ func TestDownloadWorkerWaitsForEstablishedQBittorrentWithoutNewAttempt(t *testin
 	client.mu.Lock()
 	submits := client.submits
 	client.mu.Unlock()
-	if job.AttemptCount != 1 || attempts != 1 || submits != 0 || task.LastErrorCode != "" || task.LastErrorMessage != "" {
+	if job.AttemptCount != 1 || attempts != 1 || job.FailureRetryCount != 0 || submits != 0 || task.LastErrorCode != "" || task.LastErrorMessage != "" {
 		t.Fatalf("job=%+v attempts=%d submits=%d task=%+v", job, attempts, submits, task)
+	}
+	if len(businessRecords(t, &businessLog, "event_code", "download.reconnect_wait")) != 1 || len(businessRecords(t, &businessLog, "event_code", "download.reconnected")) != 1 {
+		t.Fatal("reconnect narrative was missing or repeated every poll")
+	}
+	terminals := businessRecords(t, &businessLog, "event_code", "download.finish")
+	if len(terminals) != 1 || terminals[0]["outcome"] != "finished" || terminals[0]["job_id"] != created.JobID {
+		t.Fatalf("download terminal fact=%+v", terminals)
+	}
+	for _, forbidden := range []string{"provider-hash", "magnet:", root, "http://qbit.example.test", "媒体已入库"} {
+		if strings.Contains(businessLog.String(), forbidden) {
+			t.Fatalf("download log exposed private/fictional facts: %q", forbidden)
+		}
 	}
 }
 
@@ -1574,43 +2768,53 @@ func TestDownloadWorkerReconnectWaitStopsWithContext(t *testing.T) {
 	}
 	worker := NewDownloadWorker(downloads)
 	worker.reconnectInterval = time.Hour
+	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
+	if result.ErrorCode != "" || result.RetryAt == nil {
+		t.Fatalf("bounded reconnect=%+v", result)
+	}
+	if err := queue.RetryLater(created.JobID, claimed.LeaseToken, "", "", *result.RetryAt); err != nil {
+		t.Fatal(err)
+	}
+	var saved models.Job
+	if err := queue.db.First(&saved, "id = ?", created.JobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != models.JobStatusRetryWait || saved.FailureRetryCount != 0 || saved.LeaseTokenHash != "" {
+		t.Fatalf("reconnect retained execution capacity: %+v", saved)
+	}
+	var admission models.DownloadAdmission
+	if err := queue.db.First(&admission, "acquisition_key = ?", "task:"+created.ID).Error; err != nil || admission.State != "held" {
+		t.Fatalf("original acquisition lost: %+v %v", admission, err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	resultCh := make(chan WorkerResult, 1)
-	go func() { resultCh <- worker.Run(ctx, workerRuntime{queue: queue, job: *claimed}, *claimed) }()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		var task models.DownloadTask
-		if err := queue.db.First(&task, "id = ?", created.ID).Error; err != nil {
-			t.Fatal(err)
-		}
-		if task.ProviderStatus == "unavailable" && task.LastErrorCode == "downloader_unavailable" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("worker did not persist reconnect wait: task=%+v", task)
-		}
-		time.Sleep(time.Millisecond)
-	}
-	var runningJob models.Job
-	if err := queue.db.First(&runningJob, "id = ?", created.JobID).Error; err != nil {
-		t.Fatal(err)
-	}
-	var attempts int64
-	if err := queue.db.Model(&models.JobAttempt{}).Where("job_id = ?", created.JobID).Count(&attempts).Error; err != nil {
-		t.Fatal(err)
-	}
-	if runningJob.Status != models.JobStatusRunning || runningJob.AttemptCount != 1 || attempts != 1 {
-		t.Fatalf("reconnect wait changed job attempt: job=%+v attempts=%d", runningJob, attempts)
-	}
 	cancel()
-	select {
-	case result := <-resultCh:
-		if result.ErrorCode != "" || result.RetryAt != nil {
-			t.Fatalf("result=%+v", result)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("reconnect wait ignored cancellation")
+	if result := worker.Run(ctx, workerRuntime{queue: queue, job: *claimed}, *claimed); result.RetryAt != nil || result.ErrorCode != "" {
+		t.Fatalf("cancelled observation=%+v", result)
 	}
+	// An old terminal tracking Job is independently observed, not restarted.
+	if err := queue.db.Model(&models.Job{}).Where("id = ?", created.JobID).Updates(map[string]any{"status": models.JobStatusFailed, "last_error_code": "old_tracking_failed"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	client.getErr = nil
+	client.seedTask = &downloadpkg.Task{ID: "provider-hash", Status: "completed", Completed: true}
+	client.mu.Unlock()
+	if err := worker.RecoverOfflineStops(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.db.First(&admission, "acquisition_key = ?", "task:"+created.ID).Error; err != nil || admission.State != "released" {
+		t.Fatalf("legacy completed native task retained capacity: %+v %v", admission, err)
+	}
+	if err := queue.db.First(&saved, "id = ?", created.JobID).Error; err != nil || saved.Status != models.JobStatusFailed {
+		t.Fatal("admission observation revived the old Job")
+	}
+	client.mu.Lock()
+	writes := client.submits
+	client.mu.Unlock()
+	if writes != 0 {
+		t.Fatal("legacy admission reconciliation submitted native work")
+	}
+
 }
 
 func TestManagedQBittorrentTagCleanupIsDurableAndRetryable(t *testing.T) {
@@ -1731,7 +2935,7 @@ func TestDownloadWorkerRecoversLegacyLeaseFailureWithoutResubmit(t *testing.T) {
 	}
 	worker := NewDownloadWorker(downloads)
 	worker.pollInterval = time.Millisecond
-	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
+	result := finishScheduledDownload(t, worker, queue, claimed)
 	if result.ErrorCode != "" || result.RetryAt != nil {
 		t.Fatalf("result=%+v", result)
 	}
@@ -1863,6 +3067,7 @@ func TestDownloadWorkerAutomaticallyRoutesUnrecognizedWithoutTMDBCredential(t *t
 	for _, code := range []string{authz.PermissionDownloadersCreate, authz.PermissionDownloadsCreate, authz.PermissionDownloadsReadAll, authz.PermissionJobsRespond} {
 		actor.Permissions[code] = struct{}{}
 	}
+	persistFixtureAuthority(t, queue.db, actor)
 	store, err := credential.Open(filepath.Join(t.TempDir(), "credentials.key"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -1895,7 +3100,7 @@ func TestDownloadWorkerAutomaticallyRoutesUnrecognizedWithoutTMDBCredential(t *t
 	}
 	worker := NewDownloadWorker(downloads)
 	worker.pollInterval = time.Millisecond
-	result := worker.Run(context.Background(), workerRuntime{queue: queue, job: *claimed}, *claimed)
+	result := finishScheduledDownload(t, worker, queue, claimed)
 	if result.Wait != nil || result.ErrorCode != "" || !client.metadataOnly || !client.paused || !client.resumed {
 		t.Fatalf("result=%+v metadataOnly=%v paused=%v", result, client.metadataOnly, client.paused)
 	}
@@ -1911,6 +3116,12 @@ func TestDownloadWorkerAutomaticallyRoutesUnrecognizedWithoutTMDBCredential(t *t
 	}
 	if task.Phase != models.DownloadTaskStatusCompleted {
 		t.Fatalf("completion phase=%q", task.Phase)
+	}
+	client.mu.Lock()
+	submits := client.submits
+	client.mu.Unlock()
+	if submits != 1 {
+		t.Fatalf("classification fallback resubmitted the download: submits=%d", submits)
 	}
 	var actionCount int64
 	if err := queue.db.Model(&models.JobActionRequest{}).Where("job_id = ?", task.JobID).Count(&actionCount).Error; err != nil || actionCount != 0 {
@@ -1952,34 +3163,6 @@ func TestRouteCategoryUpdatesExistingCategoryToTaskStagingSnapshotBeforeResume(t
 		t.Fatalf("categoryPath=%q routedPath=%q resumed=%v", client.categoryPath, client.routedPath, client.resumed)
 	}
 	if got := strings.Join(client.categoryCalls, ","); got != "categories,update,categories,set,resume" {
-		t.Fatalf("category call order=%q", got)
-	}
-}
-
-func TestRouteCategoryRepairsExistingCategoryWithEmptySavePath(t *testing.T) {
-	downloads, _, _, _, _ := downloadFixture(t)
-	root := t.TempDir()
-	client := &metadataDownloadClient{stubDownloadClient: &stubDownloadClient{}, categories: []downloadpkg.Category{{Name: "电影"}}}
-	worker := NewDownloadWorker(downloads)
-	task := persistedRouteTask(t, downloads, "route-empty-path", root)
-	if err := worker.routeCategory(context.Background(), &task, client, root, "电影", "classified", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(client.categoryCalls, ","); got != "categories,update,categories,set,resume" {
-		t.Fatalf("category call order=%q", got)
-	}
-}
-
-func TestRouteCategoryCreatesAndVerifiesNewCategoryBeforeResume(t *testing.T) {
-	downloads, _, _, _, _ := downloadFixture(t)
-	root := t.TempDir()
-	client := &metadataDownloadClient{stubDownloadClient: &stubDownloadClient{}}
-	worker := NewDownloadWorker(downloads)
-	task := persistedRouteTask(t, downloads, "route-create", root)
-	if err := worker.routeCategory(context.Background(), &task, client, root, "剧集", "classified", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(client.categoryCalls, ","); got != "categories,create,categories,set,resume" {
 		t.Fatalf("category call order=%q", got)
 	}
 }
@@ -2166,11 +3349,13 @@ func TestProviderRoutingFailureDoesNotPersistClassifiedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := queue.db.Model(&models.DownloadTask{}).Where("id = ?", created.ID).Updates(map[string]any{"provider_task_id": "provider-hash", "phase": models.DownloadTaskStatusClassifying}).Error; err != nil {
+		t.Fatal(err)
+	}
 	var task models.DownloadTask
 	if err := queue.db.First(&task, "id = ?", created.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	task.ProviderTaskID = "provider-hash"
 	worker := NewDownloadWorker(downloads)
 	confidence, tmdbID := .98, int64(550)
 	match := scrapeMatch{Title: "Example", MediaType: "movie", Category: "电影", TMDBID: &tmdbID, Confidence: &confidence, Confident: true}
@@ -2178,15 +3363,18 @@ func TestProviderRoutingFailureDoesNotPersistClassifiedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &metadataDownloadClient{stubDownloadClient: &stubDownloadClient{}, setCategoryErr: downloadpkg.Error("downloader_unavailable", true, errors.New("offline"))}
-	if err := worker.routeCategory(context.Background(), &task, client, root, match.Category, "classified", "", ""); err == nil {
-		t.Fatal("provider routing failure was ignored")
+	if err := worker.routeCategory(context.Background(), &task, client, root, match.Category, "classified", "", ""); codeOfProviderError(err) != "downloader_unavailable" {
+		t.Fatalf("provider routing failure was not preserved: %v", err)
 	}
 	var persisted models.DownloadTask
 	if err := queue.db.First(&persisted, "id = ?", created.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if persisted.ScrapeStatus != "matched" || persisted.ScrapeStatus == "classified" || client.resumed {
+	if persisted.ScrapeStatus != "matched" || persisted.Phase != models.DownloadTaskStatusClassifying || persisted.ProviderTaskID != task.ProviderTaskID || persisted.IdentitySnapshotJSON != task.IdentitySnapshotJSON || persisted.IdentityRevision != task.IdentityRevision || client.resumed || client.submits != 0 {
 		t.Fatalf("routing failure skipped retry state: status=%q resumed=%v", persisted.ScrapeStatus, client.resumed)
+	}
+	if got := strings.Join(client.categoryCalls, ","); got != "categories,create,categories,set" {
+		t.Fatalf("failed provider route call order=%q", got)
 	}
 }
 

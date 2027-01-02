@@ -628,6 +628,7 @@ func (host *Host) http(ctx context.Context, pluginID string, authorization plugi
 	if method != http.MethodGet && method != http.MethodPost {
 		return httpResponse{}, denied("plugin_http_method_denied", nil)
 	}
+	observeHTTPMethod(ctx, method)
 	target, err := url.Parse(input.URL)
 	if err != nil || target.Scheme != "https" || target.User != nil || target.Hostname() == "" || target.Fragment != "" || target.Port() != "" {
 		return httpResponse{}, denied("plugin_http_url_denied", err)
@@ -1292,16 +1293,6 @@ func (host *Host) publicHostAddresses(ctx context.Context, hostname string) ([]n
 		return nil, denied("plugin_http_dns_unavailable", err)
 	}
 	return addresses, requirePublicAddresses(addresses)
-}
-
-func requirePublicAddresses(addresses []net.IPAddr) error {
-	for _, address := range addresses {
-		ip := address.IP
-		if address.Zone != "" || ip == nil || ip.To16() == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || isFakeIP(ip) {
-			return denied("plugin_http_private_address_denied", nil)
-		}
-	}
-	return nil
 }
 
 func domainAllowed(hostname string, permissions []contract.Permission) bool {

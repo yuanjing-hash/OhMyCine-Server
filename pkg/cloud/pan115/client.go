@@ -1,6 +1,7 @@
 package pan115
 
 import (
+	"bytes"
 	"context"
 	"encoding/base32"
 	"encoding/hex"
@@ -84,7 +85,10 @@ type directoryPathSDK interface {
 	DirName2CID(string) (*pan115sdk.APIGetDirIDResp, error)
 }
 
-type sdkAdapter struct{ *pan115sdk.Pan115Client }
+type sdkAdapter struct {
+	*pan115sdk.Pan115Client
+	nativeUIDMu sync.Mutex
+}
 
 var _ directoryPathSDK = (*sdkAdapter)(nil)
 
@@ -196,6 +200,7 @@ func (s *sdkAdapter) ListTreeFolders(pickCode string, page, limit int64) ([]bulk
 }
 
 type Client struct {
+	selective       *selectiveOfflineState
 	sdk             sdkClient
 	downloadHTTP    *http.Client
 	listRate        *rate.Limiter
@@ -233,6 +238,10 @@ func New(config cloud.Config) (cloud.Driver, error) {
 	if err != nil {
 		return nil, cloud.Error(cloud.CodeCookieInvalid, false, err)
 	}
+	resourceAccount, err := credentialResourceAccount(parsed)
+	if err != nil {
+		return nil, cloud.Error(cloud.CodeCookieInvalid, false, err)
+	}
 	credential := &pan115sdk.Credential{UID: parsed.UID, CID: parsed.CID, SEID: parsed.SEID, KID: parsed.KID}
 	httpClient := &http.Client{
 		Timeout:       defaultTimeout,
@@ -242,9 +251,13 @@ func New(config cloud.Config) (cloud.Driver, error) {
 	// fail" response for generic and iOS user agents. 115Browser is required
 	// for offline submission and remains compatible with the read APIs.
 	sdk := pan115sdk.New(pan115sdk.WithClient(httpClient), pan115sdk.UA(pan115sdk.UA115Browser)).ImportCredential(credential)
+	// Wrap the SDK-created transport, preserving its DNS/proxy/TLS and pooling
+	// configuration. Diagnostics never substitute another HTTP route.
+	httpClient.Transport = offlineDiagnosticTransport{base: httpClient.Transport}
 	return &Client{
+		selective:  &selectiveOfflineState{store: config.Operations, account: resourceAccount},
 		beforeCall: config.BeforeCall, onCallResult: config.OnCallResult,
-		sdk: &sdkAdapter{sdk}, downloadHTTP: newDownloadHTTPClient(), listRate: rate.NewLimiter(rate.Every(2*time.Second), 1),
+		sdk: &sdkAdapter{Pan115Client: sdk}, downloadHTTP: newDownloadHTTPClient(), listRate: rate.NewLimiter(rate.Every(2*time.Second), 1),
 		interactiveRate: rate.NewLimiter(rate.Every(250*time.Millisecond), 1), pipelineRate: rate.NewLimiter(rate.Every(250*time.Millisecond), 1),
 		bulkRate: rate.NewLimiter(rate.Every(bulkRequestSpacing), 1), directRate: rate.NewLimiter(rate.Every(time.Second), 1),
 		offlineRate: rate.NewLimiter(rate.Every(2*time.Second), 1), eventRate: rate.NewLimiter(rate.Every(5*time.Second), 1),
@@ -261,13 +274,122 @@ func New(config cloud.Config) (cloud.Driver, error) {
 	}, nil
 }
 
+// offlineWireFailure retains only finite response facts. SDK CheckErr otherwise
+// drops HTTP status and includes the complete (potentially secret) body in its
+// error. Its typed cause still controls definite-rejection/retry semantics.
+type offlineWireFailure struct {
+	operation, responseKind   string
+	httpStatus, providerErrno int
+	risk, transient           bool
+	cause                     error
+}
+
+func (e *offlineWireFailure) Error() string { return "115 offline request failed" }
+func (e *offlineWireFailure) Unwrap() error { return e.cause }
+func (e *offlineWireFailure) Timeout() bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(e.cause, &timeout) && timeout.Timeout()
+}
+func (e *offlineWireFailure) ProviderFailureDetails() (string, int, int, string) {
+	return e.operation, e.httpStatus, e.providerErrno, e.responseKind
+}
+
+type offlineDiagnosticTransport struct{ base http.RoundTripper }
+
+func (t offlineDiagnosticTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(request)
+	operation := ordinaryWireOperation(request)
+	if err != nil || operation == "" {
+		return response, err
+	}
+	failure := &offlineWireFailure{operation: operation, httpStatus: response.StatusCode}
+	fail := func(kind string, cause error) (*http.Response, error) {
+		response.Body.Close()
+		failure.responseKind, failure.cause = kind, cause
+		return nil, failure
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		cause := error(pan115sdk.ErrUnexpected)
+		if response.StatusCode == 405 || response.StatusCode == 429 {
+			failure.risk = true
+			cause = cloud.Error(cloud.CodeRateLimited, true, cause)
+		}
+		failure.transient = response.StatusCode == 502 || response.StatusCode == 503 || response.StatusCode == 504
+		return fail("http_error", cause)
+	}
+	const limit = 2 << 20
+	raw, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil {
+		failure.transient = isTransientResponse(err)
+		return fail("read_error", err)
+	}
+	if len(raw) > limit {
+		return fail("response_too_large", pan115sdk.ErrUnexpected)
+	}
+	var envelope pan115sdk.BasicResp
+	if json.Unmarshal(raw, &envelope) != nil {
+		return fail("invalid_response", pan115sdk.ErrUnexpected)
+	}
+	if !envelope.State {
+		failure.providerErrno = int(envelope.Errno)
+		if failure.providerErrno == 0 {
+			failure.providerErrno = envelope.ErrNo
+		}
+		// Preserve the existing account-recovery classification before dropping
+		// the SDK's body-bearing error. Only these private booleans survive;
+		// neither the raw response nor its message becomes an error cause.
+		observed := pan115sdk.GetErr(failure.providerErrno, string(raw))
+		failure.risk, failure.transient = isRiskResponse(observed), isTransientResponse(observed)
+		// Share metadata can remain readable after expiration. This receive
+		// rejection is permanent, but only an explicit boolean failure and the
+		// exact business code prove it; a lost/malformed response does not.
+		if operation == "share_receive" && expiredShareReceiveResponse(raw) {
+			return fail("provider_error", cloud.Error(cloud.CodeShareExpired, false, nil))
+		}
+		return fail("provider_error", pan115sdk.GetErr(failure.providerErrno))
+	}
+	response.Body.Close()
+	response.Body = io.NopCloser(bytes.NewReader(raw))
+	return response, nil
+}
+
+func ordinaryWireOperation(request *http.Request) string {
+	if request.Method != http.MethodPost || request.URL.Scheme != "https" {
+		return ""
+	}
+	if request.URL.Host == "webapi.115.com" && request.URL.Path == "/share/receive" {
+		return "share_receive"
+	}
+	if request.URL.Host != "lixian.115.com" {
+		return ""
+	}
+	q := request.URL.Query()
+	if request.URL.Path == "/lixianssp/" && q.Get("ac") == "add_task_urls" {
+		return "submit"
+	}
+	if request.URL.Path == "/lixian/" && q.Get("ct") == "lixian" {
+		switch q.Get("ac") {
+		case "task_lists":
+			return "reconcile"
+		case "task_del":
+			return "cancel"
+		}
+	}
+	return ""
+}
+
 func (c *Client) Provider() string { return cloud.ProviderPan115 }
 
 func (c *Client) Capabilities() cloud.Capabilities {
 	return cloud.Capabilities{NetworkDrive: true, DirectoryList: true, Watch: true, NativeOfflineDownload: true, ShareReceive: true, TemporaryDirectURL: true, SignedProxy: true, FileUpload: true, ChangeCursor: true, CreateDirectory: true, Move: true, Copy: true, Rename: true, Recycle: true}
 }
 
-const maxShareTopLevelItems = 1000
+const (
+	maxShareTopLevelItems = 1000
+	// The official share page defines ShareState.Expired = 7. The outer
+	// response state only indicates that the metadata request succeeded.
+	shareStateExpired = 7
+)
 
 var shareCodePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{4,128}$`)
 var shareItemIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -347,6 +469,9 @@ func (c *Client) InspectShareDirectory(ctx context.Context, raw, directoryID str
 		if page == nil {
 			return cloud.ShareSnapshot{}, cloud.Error(cloud.CodeResponseInvalid, true, errors.New("115 returned no share snapshot"))
 		}
+		if page.Data.ShareState == shareStateExpired || page.Data.Shareinfo.ShareState == shareStateExpired {
+			return cloud.ShareSnapshot{}, cloud.Error(cloud.CodeShareExpired, false, nil)
+		}
 		if page.Data.Count > maxShareTopLevelItems {
 			return cloud.ShareSnapshot{}, cloud.Error(cloud.CodeShareTooLarge, false, errors.New("share contains too many top-level items"))
 		}
@@ -424,7 +549,7 @@ func (c *Client) ReceiveShare(ctx context.Context, snapshot cloud.ShareSnapshot,
 	if !ok {
 		return cloud.Error(cloud.CodeUnavailable, false, errors.New("115 share API is unavailable"))
 	}
-	if err := c.waitAndCall(ctx, c.offlineRate, func() error {
+	if err := c.waitAndCallOwned(ctx, c.offlineRate, func() error {
 		return sdk.ReceiveShare(snapshot.ShareCode, snapshot.ReceiveCode, ids, directoryID)
 	}); err != nil {
 		return mapError(err)
@@ -443,7 +568,7 @@ func (c *Client) CreateDirectory(ctx context.Context, parentID, name string) (cl
 		return cloud.Item{}, cloud.Error(cloud.CodeUnavailable, false, errors.New("115 mutation API is unavailable"))
 	}
 	var itemID string
-	if err := c.waitAndCall(ctx, c.mkdirRate, func() error {
+	if err := c.waitAndCallOwned(ctx, c.mkdirRate, func() error {
 		var callErr error
 		itemID, callErr = sdk.Mkdir(parentID, name)
 		return callErr
@@ -496,7 +621,13 @@ func (c *Client) Upload(ctx context.Context, request cloud.UploadRequest) (cloud
 		<-c.callSlots
 		return cloud.Item{}, err
 	}
-	uploadErr := sdk.UploadFastOrByMultipart(parentID, name, request.Size, file, pan115sdk.UploadMultipartWithThreadsNum(1))
+	request.ParentID, request.Name = parentID, name
+	var uploadErr error
+	if observed, ok := c.sdk.(observedUploadSDK); ok {
+		uploadErr = observed.UploadObserved(ctx, request, file)
+	} else {
+		uploadErr = sdk.UploadFastOrByMultipart(parentID, name, request.Size, file, pan115sdk.UploadMultipartWithThreadsNum(1))
+	}
 	<-c.callSlots
 	c.recordOutcome(uploadErr)
 	if c.onCallResult != nil {
@@ -586,7 +717,7 @@ func (c *Client) RecycleMany(ctx context.Context, itemIDs []string) error {
 	if !ok {
 		return cloud.Error(cloud.CodeUnavailable, false, errors.New("115 mutation API is unavailable"))
 	}
-	if err := c.waitAndCall(ctx, c.recycleRate, func() error { return sdk.Delete(items...) }); err != nil {
+	if err := c.waitAndCallOwned(ctx, c.recycleRate, func() error { return sdk.Delete(items...) }); err != nil {
 		return mapError(err)
 	}
 	return nil
@@ -710,13 +841,31 @@ func (c *Client) SubmitOffline(ctx context.Context, uri, directoryID string) (cl
 	if uri == "" || len(uri) > 8192 || strings.ContainsAny(uri, "\x00\r\n") {
 		return cloud.OfflineTask{}, cloud.Error(cloud.CodeResponseInvalid, false, errors.New("offline URI is invalid"))
 	}
+	if c.ordinaryStore() != nil {
+		hash, err := ordinaryURIHash(uri)
+		if err != nil {
+			return cloud.OfflineTask{}, err
+		}
+		if hash != "" {
+			return c.submitOrdinaryOffline(ctx, uri, directoryID, hash)
+		}
+	}
 	var hashes []string
-	err := c.waitAndCall(ctx, c.offlineRate, func() error {
+	err := c.waitAndCallOwned(ctx, c.offlineRate, func() error {
 		var err error
-		hashes, err = c.sdk.AddOfflineTaskURIs([]string{uri}, directoryID)
+		hashes, err = c.addOfflineURIs(ctx, []string{uri}, directoryID)
 		return err
 	})
 	if err != nil {
+		if definiteOfflineRejection(err) {
+			recorded, recordErr := cloud.RecordOfflineNonAcceptance(ctx)
+			if recordErr != nil {
+				return cloud.OfflineTask{}, cloud.Error(cloud.CodeMutationUnknown, true, recordErr)
+			}
+			if recorded {
+				return cloud.OfflineTask{}, cloud.WithDefiniteSubmissionNonAcceptance(mapError(err))
+			}
+		}
 		if recovered, ok := c.recoverSubmittedOffline(ctx, uri); ok {
 			return recovered, nil
 		}
@@ -729,8 +878,11 @@ func (c *Client) SubmitOffline(ctx context.Context, uri, directoryID string) (cl
 		return cloud.OfflineTask{}, cloud.Error(cloud.CodeResponseInvalid, true, errors.New("115 returned no offline task identity"))
 	}
 	taskID := strings.TrimSpace(hashes[0])
+	if err := c.checkOrdinaryOwner(ctx, taskID, ""); err != nil {
+		return cloud.OfflineTask{}, err
+	}
 	c.offlinePages.Store(taskID, int64(1))
-	return cloud.OfflineTask{ID: taskID, Status: "queued", ProviderStatus: 0}, nil
+	return cloud.OfflineTask{DirectoryID: directoryID, ID: taskID, Status: "queued", ProviderStatus: 0}, nil
 }
 
 func (c *Client) recoverSubmittedOffline(ctx context.Context, uri string) (cloud.OfflineTask, bool) {
@@ -778,6 +930,20 @@ func offlineInfoHash(uri string) (string, bool) {
 }
 
 func (c *Client) GetOffline(ctx context.Context, taskID string) (cloud.OfflineTask, error) {
+	if err := c.checkOrdinaryOwner(ctx, taskID, ""); err != nil {
+		return cloud.OfflineTask{}, err
+	}
+	task, err := c.getOfflineNative(ctx, taskID)
+	if err == nil {
+		err = c.checkOrdinaryOwner(ctx, task.ID, "")
+	}
+	if err != nil {
+		return cloud.OfflineTask{}, err
+	}
+	return task, nil
+}
+
+func (c *Client) getOfflineNative(ctx context.Context, taskID string) (cloud.OfflineTask, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return cloud.OfflineTask{}, cloud.Error(cloud.CodeResponseInvalid, false, errors.New("offline task identity is empty"))
@@ -852,6 +1018,9 @@ func (c *Client) CancelOffline(ctx context.Context, taskID string, deleteFiles b
 	if taskID == "" {
 		return cloud.Error(cloud.CodeResponseInvalid, false, errors.New("offline task identity is empty"))
 	}
+	if hash, ok := nativeV1Hash(taskID); ok && c.ordinaryStore() != nil {
+		return c.cancelOrdinaryOffline(ctx, hash, deleteFiles)
+	}
 	if err := c.waitAndCall(ctx, c.offlineRate, func() error { return c.sdk.DeleteOfflineTasks([]string{taskID}, deleteFiles) }); err != nil {
 		return mapError(err)
 	}
@@ -884,7 +1053,12 @@ func mapOfflineTask(task *pan115sdk.OfflineTask) cloud.OfflineTask {
 	if outputID == "" {
 		outputID = strings.TrimSpace(task.FileId)
 	}
-	return cloud.OfflineTask{ID: strings.TrimSpace(task.InfoHash), Name: strings.TrimSpace(task.Name), Status: status, Progress: &progress, BytesTotal: &total, ETASeconds: &eta, OutputItemID: outputID, Completed: completed, Failed: failed, ProviderStatus: task.Status}
+	var added *time.Time
+	if task.AddTime > 0 {
+		value := time.Unix(task.AddTime, 0).UTC()
+		added = &value
+	}
+	return cloud.OfflineTask{DirectoryID: strings.TrimSpace(task.DirId), StartedAt: added, StartProvenance: "provider_added", ID: strings.TrimSpace(task.InfoHash), Name: strings.TrimSpace(task.Name), Status: status, Progress: &progress, BytesTotal: &total, ETASeconds: &eta, OutputItemID: outputID, Completed: completed, Failed: failed, ProviderStatus: task.Status}
 }
 
 func (c *Client) Probe(ctx context.Context) (cloud.Account, error) {
@@ -1320,16 +1494,24 @@ func (c *Client) DirectURL(ctx context.Context, request cloud.DirectURLRequest) 
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return cloud.TemporaryURL{}, cloud.Error(cloud.CodeResponseInvalid, false, errors.New("115 returned an invalid direct URL"))
 	}
-	// 115driver v1.3.5 returns the headers of the Cookie-authenticated API
-	// request that acquired the URL (including Cookie and Content-Type). Those
-	// are not CDN playback requirements and exposing them through TemporaryURL
-	// makes a safe 302 impossible. 115 playback URLs are bound only to the
-	// acquisition User-Agent, which the redirected client already sends again.
-	// Keep that semantic requirement explicit and discard the SDK's acquisition
-	// headers at the provider boundary.
+	// A downurl Set-Cookie can be optional. Internal reads keep it. Only
+	// redirects check whether this URL works with the client UA alone.
 	headers := make(http.Header)
 	if request.UserAgent != "" {
 		headers.Set("User-Agent", request.UserAgent)
+	}
+	if cookie := info.Header.Get("Cookie"); cookie != "" {
+		needsCookie := true
+		if request.ForRedirect {
+			ok, err := c.checkRedirectRange(ctx, parsed, request.UserAgent, int64(info.FileSize))
+			if err != nil {
+				return cloud.TemporaryURL{}, cloud.Error(cloud.CodeUnavailable, true, err)
+			}
+			needsCookie = !ok
+		}
+		if needsCookie {
+			headers.Set("Cookie", cookie)
+		}
 	}
 	return cloud.TemporaryURL{URL: parsed.String(), Headers: headers, ExpiresAt: directURLExpiry(parsed, time.Now().UTC())}, nil
 }
@@ -1349,6 +1531,21 @@ func newDownloadHTTPClient() *http.Client {
 			for key := range request.Header {
 				if !strings.EqualFold(key, "User-Agent") && !strings.EqualFold(key, "Range") && !strings.EqualFold(key, "Accept-Encoding") {
 					request.Header.Del(key)
+				}
+			}
+			// A downurl Cookie belongs to its returned origin, not arbitrary
+			// hosts reached later. Restore it only on that exact origin.
+			sameOrigin := len(previous) > 0
+			for _, prior := range previous {
+				// validateDownloadURL permits HTTPS port 443 only, including
+				// its omitted default spelling.
+				if !strings.EqualFold(request.URL.Scheme, prior.URL.Scheme) || !strings.EqualFold(request.URL.Hostname(), prior.URL.Hostname()) {
+					sameOrigin = false
+				}
+			}
+			if sameOrigin {
+				if cookie := previous[0].Header.Get("Cookie"); cookie != "" {
+					request.Header.Set("Cookie", cookie)
 				}
 			}
 			return nil
@@ -1381,12 +1578,9 @@ func (c *Client) OpenRead(ctx context.Context, request cloud.ReadRequest) (cloud
 	if err := validateDownloadURL(httpRequest.URL); err != nil {
 		return cloud.ReadResult{}, cloud.Error(cloud.CodeResponseInvalid, false, err)
 	}
-	// 115 download URLs are bound only to the acquisition User-Agent. Never
-	// forward API cookies, Authorization or other acquisition headers to a CDN,
-	// even if a future SDK version puts them back into TemporaryURL.Headers.
-	if userAgent := strings.TrimSpace(temporary.Headers.Get("User-Agent")); userAgent != "" {
-		httpRequest.Header.Set("User-Agent", userAgent)
-	}
+	// These are the URL-specific requirements, separated from account API
+	// credentials by sdkAdapter. Keep them inside the Server read boundary.
+	httpRequest.Header = temporary.Headers.Clone()
 	httpRequest.Header.Set("Accept-Encoding", "identity")
 	if request.Offset > 0 {
 		httpRequest.Header.Set("Range", fmt.Sprintf("bytes=%d-", request.Offset))
@@ -1443,6 +1637,18 @@ func (c *Client) guardCredential(ctx context.Context) error {
 }
 
 func (c *Client) waitAndCall(ctx context.Context, limiter *rate.Limiter, call func() error) error {
+	return c.waitAndCallMode(ctx, limiter, call, false)
+}
+
+// A durable resource-operation owner must not classify or release an SDK
+// write while its context-less call still runs. The original operation owns
+// this finite physical completion join, so a confirmed
+// late identity can still reach the worker's existing cancellation cleanup.
+func (c *Client) waitAndCallOwned(ctx context.Context, limiter *rate.Limiter, call func() error) error {
+	return c.waitAndCallMode(ctx, limiter, call, true)
+}
+
+func (c *Client) waitAndCallMode(ctx context.Context, limiter *rate.Limiter, call func() error, join bool) error {
 	waitStarted := time.Now()
 	waitRecorded := false
 	defer func() {
@@ -1484,13 +1690,17 @@ func (c *Client) waitAndCall(ctx context.Context, limiter *rate.Limiter, call fu
 	go func() {
 		defer func() { <-c.callSlots }()
 		callStarted := time.Now()
-		err := call()
+		err := ctx.Err()
+		if err == nil {
+			err = call()
+		}
 		cloud.RecordProviderCall(ctx, time.Since(callStarted))
 		// Record the provider outcome in the calling generation even when the
 		// caller's context is cancelled while the context-less SDK call is still
 		// in flight. Otherwise a late 405/429 would be silently dropped and the
 		// next operation could bypass the shared account recovery state.
 		c.recordOutcome(err)
+		err = c.withRecoveryTiming(err)
 		if c.onCallResult != nil {
 			c.onCallResult(mapError(err))
 		}
@@ -1500,6 +1710,9 @@ func (c *Client) waitAndCall(ctx context.Context, limiter *rate.Limiter, call fu
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		if join {
+			return <-done
+		}
 		return ctx.Err()
 	}
 }
@@ -1539,8 +1752,9 @@ func (c *Client) waitForRecovery(ctx context.Context) error {
 	}
 	now := c.now()
 	if c.circuitTil.After(now) {
+		until := c.recoveryDeadlineLocked()
 		c.stateMu.Unlock()
-		return errCircuitOpen
+		return cloud.WithRetryNotBefore(errCircuitOpen, until, cloud.RetryReasonProviderCooldown)
 	}
 	until := c.backoffTil
 	c.stateMu.Unlock()
@@ -1551,10 +1765,34 @@ func (c *Client) waitForRecovery(ctx context.Context) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return c.withRecoveryTiming(ctx.Err())
 	case <-timer.C:
 		return nil
 	}
+}
+
+func (c *Client) recoveryDeadlineLocked() time.Time {
+	until := c.backoffTil
+	if c.circuitTil.After(until) {
+		until = c.circuitTil
+	}
+	return until
+}
+
+func (c *Client) withRecoveryTiming(err error) error {
+	if err == nil {
+		return nil
+	}
+	if code, _ := cloud.ErrorInfo(mapError(err)); code != cloud.CodeRateLimited && code != cloud.CodeUnavailable {
+		return err
+	}
+	c.stateMu.Lock()
+	until, now := c.recoveryDeadlineLocked(), c.now()
+	c.stateMu.Unlock()
+	if !until.After(now) {
+		return err
+	}
+	return cloud.WithRetryNotBefore(err, until, cloud.RetryReasonProviderCooldown)
 }
 
 func (c *Client) recordOutcome(err error) {
@@ -1625,12 +1863,24 @@ func defaultJitter() time.Duration {
 }
 
 func isRiskResponse(err error) bool {
+	var wire *offlineWireFailure
+	if errors.As(err, &wire) && wire.risk {
+		return true
+	}
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "429") || strings.Contains(message, "405") || strings.Contains(message, "rate") || strings.Contains(message, "频繁") || strings.Contains(message, "风控")
 }
 
 func isTransientResponse(err error) bool {
+	var wire *offlineWireFailure
+	if errors.As(err, &wire) && wire.transient {
+		return true
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
 		return true
 	}
 	message := strings.ToLower(err.Error())
@@ -1705,4 +1955,39 @@ func mapError(err error) error {
 		return cloud.Error(cloud.CodeNotFound, false, err)
 	}
 	return cloud.Error(cloud.CodeUnavailable, true, err)
+}
+
+// The pinned SDK performs GetUser when UserID is empty. Finish that read before
+// recording the original native Add boundary; never place a mutable recorder on
+// the cached SDK/HTTP client shared by concurrent operations.
+func (s *sdkAdapter) AddOfflineTaskURIsContext(ctx context.Context, uris []string, directory string) ([]string, error) {
+	s.nativeUIDMu.Lock()
+	if s.UserID <= 0 {
+		user, err := s.GetUser()
+		if err != nil {
+			s.nativeUIDMu.Unlock()
+			return nil, err
+		}
+		if user == nil || user.UserID <= 0 {
+			s.nativeUIDMu.Unlock()
+			return nil, cloud.Error(cloud.CodeResponseInvalid, false, nil)
+		}
+		s.UserID = user.UserID
+	}
+	s.nativeUIDMu.Unlock()
+	if err := cloud.RecordOfflineDispatch(ctx, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	return s.Pan115Client.AddOfflineTaskURIs(uris, directory)
+}
+func (c *Client) addOfflineURIs(ctx context.Context, uris []string, directory string) ([]string, error) {
+	if sdk, ok := c.sdk.(interface {
+		AddOfflineTaskURIsContext(context.Context, []string, string) ([]string, error)
+	}); ok {
+		return sdk.AddOfflineTaskURIsContext(ctx, uris, directory)
+	}
+	if err := cloud.RecordOfflineDispatch(ctx, c.now()); err != nil {
+		return nil, err
+	}
+	return c.sdk.AddOfflineTaskURIs(uris, directory)
 }

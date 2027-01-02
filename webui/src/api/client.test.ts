@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { APIError, api, clearCSRFToken, setCSRFToken } from '@/api/client'
+import { APIError, api, apiProgress, clearCSRFToken, setCSRFToken } from '@/api/client'
 
 function envelope(status: number, code: number, data: unknown, message = 'success') {
   return new Response(JSON.stringify({ code, message, data }), {
@@ -22,6 +22,23 @@ afterEach(() => {
 })
 
 describe('API CSRF recovery', () => {
+  it('clears rejected streaming CSRF for the next explicit action without replaying confirmation', async () => {
+    setCSRFToken('expired-token')
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(envelope(403, 40301, { error_code: 'CSRF_INVALID' }, 'CSRF 校验失败'))
+      .mockResolvedValueOnce(envelope(200, 0, { csrf_token: 'fresh-token' }))
+      .mockResolvedValueOnce(new Response('event: result\ndata: {"ready":true}\n\n', { headers: { 'Content-Type': 'text/event-stream' } }))
+    const progress = vi.fn()
+    await expect(apiProgress('/deletion-confirm', { method: 'POST', body: '{}' }, progress)).rejects.toMatchObject({ errorCode: 'CSRF_INVALID' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await expect(apiProgress('/deletion-preview', { method: 'POST', body: '{}' }, progress)).resolves.toEqual({ ready: true })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/deletion-confirm', '/api/v1/auth/csrf', '/deletion-preview'])
+    expect(new Headers(fetchMock.mock.calls[2]![1]?.headers).get('X-CSRF-Token')).toBe('fresh-token')
+    expect(fetchMock.mock.calls[2]![1]?.credentials).toBe('include')
+    expect(new Headers(fetchMock.mock.calls[2]![1]?.headers).get('Accept')).toBe('text/event-stream')
+  })
+
   it('refreshes an expired CSRF token and replays a mutation once', async () => {
     setCSRFToken('expired-token')
     const fetchMock = vi.spyOn(globalThis, 'fetch')
@@ -98,4 +115,18 @@ it('preserves safe share validation details without treating account errors as a
  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(envelope(503, 50301, { error_code: validation.error_code, share_validation: validation }, validation.message))
  await expect(api('/api/v1/discovery/share-preview')).rejects.toMatchObject({ errorCode: validation.error_code, shareValidation: validation })
  expect(dispatchEvent).not.toHaveBeenCalled()
+})
+
+it('projects only the supported offline-history challenge and never arbitrary error data', async () => {
+  const warning = { version: 1, reason: 'offline_deadline_exceeded', timeout_minutes: 30, confirmation_token: 'a'.repeat(64) }
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+  for (const payload of [warning, { ...warning, version: 2 }, { ...warning, confirmation_token: 'https://private.example/secret' }]) {
+    fetchMock.mockResolvedValueOnce(envelope(409, 40901, { error_code: 'offline_resource_confirmation_required', offline_failure_warning: { ...payload, owner_id: 99, private_url: 'secret' }, private_url: 'secret' }))
+    const error = await api('/api/v1/discovery/downloads').catch(error => error) as APIError
+    expect(error).toBeInstanceOf(APIError)
+    expect(error.offlineFailureWarning).toEqual(payload === warning ? warning : undefined)
+    expect(JSON.stringify(error)).not.toContain('secret')
+    expect(error).not.toHaveProperty('data')
+  }
+  expect(fetchMock).toHaveBeenCalledTimes(3)
 })

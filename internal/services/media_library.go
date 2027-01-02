@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/medialibrary"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	storagefs "github.com/yuanjing-hash/OhMyCine-Server/internal/storage"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/updater"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/tmdb"
 	"gorm.io/gorm"
@@ -30,33 +32,35 @@ import (
 const maxSourceAssetExtraExtensions = 16
 
 type MediaLibraryService struct {
-	db                *gorm.DB
-	catalogStore      *CatalogSnapshotStore
-	catalogScanCommit CatalogScanCommit
-	catalogFollowupMu sync.Mutex
-	audit             *AuditService
-	log               zerolog.Logger
-	mu                sync.Mutex
-	supervisors       map[uint]supervisorHandle
-	scanLocks         map[uint]*sync.Mutex
-	connections       *ConnectionService
-	metadata          *MetadataSettingsService
-	aiRecognition     *AIRecognitionSettingsService
-	ingest            MediaLibraryIngestEnqueuer
-	artifacts         *MediaArtifactService
-	changes           *MediaChangeService
-	closed            bool
-	lifeEventCtx      context.Context
-	lifeEventStop     context.CancelFunc
-	lifeEventDone     <-chan struct{}
-	lifeEventWG       sync.WaitGroup
-	lifeEventRechecks map[uint]struct{}
-	lifeEventMu       sync.Mutex
-	lifeEvents        map[string]downloaderLifeEventCandidate
-	backends          *MediaLibraryBackendRegistry
-	structure         *MediaLibraryStructureService
-	libraryArtwork    MediaLibraryArtworkScheduler
-	queue             *QueueService
+	db                   *gorm.DB
+	catalogStore         *CatalogSnapshotStore
+	catalogCompatibility *updater.CatalogCompatibility
+	catalogScanCommit    CatalogScanCommit
+	catalogFollowupMu    sync.Mutex
+	audit                *AuditService
+	log                  zerolog.Logger
+	mu                   sync.Mutex
+	supervisors          map[uint]supervisorHandle
+	scanLocks            map[uint]*sync.Mutex
+	connections          *ConnectionService
+	metadata             *MetadataSettingsService
+	aiRecognition        *AIRecognitionSettingsService
+	ingest               MediaLibraryIngestEnqueuer
+	artifacts            *MediaArtifactService
+	changes              *MediaChangeService
+	closed               bool
+	lifeEventCtx         context.Context
+	lifeEventStop        context.CancelFunc
+	lifeEventDone        <-chan struct{}
+	lifeEventWG          sync.WaitGroup
+	lifeEventRechecks    map[uint]struct{}
+	lifeEventMu          sync.Mutex
+	lifeEvents           map[string]downloaderLifeEventCandidate
+	backends             *MediaLibraryBackendRegistry
+	structure            *MediaLibraryStructureService
+	libraryArtwork       MediaLibraryArtworkScheduler
+	queue                *QueueService
+	observations         *ProviderObservationService
 }
 
 // MediaLibraryIngestEnqueuer is the narrow boundary from provider directory
@@ -130,6 +134,7 @@ type UpdateMediaLibraryInput struct {
 }
 type MediaLibraryDetail struct {
 	MediaLibraryReadiness
+	Synchronization *ProviderObservationStatus `json:"synchronization,omitempty"`
 	models.MediaLibrary
 	StorageName                  string                         `json:"storage_name"`
 	ConnectionID                 *uint                          `json:"connection_id,omitempty"`
@@ -169,6 +174,13 @@ func (s *MediaLibraryService) SetConnectionService(connections *ConnectionServic
 func (s *MediaLibraryService) SetCatalogSnapshotStore(store *CatalogSnapshotStore) {
 	s.catalogStore = store
 }
+
+// SetCatalogCompatibility installs the existing startup capability before
+// serving requests. It never grants activation authority to an unproven store.
+func (s *MediaLibraryService) SetCatalogCompatibility(compatibility *updater.CatalogCompatibility) {
+	s.catalogCompatibility = compatibility
+}
+
 func (s *MediaLibraryService) SetCatalogScanCommit(commit CatalogScanCommit) {
 	s.catalogScanCommit = commit
 }
@@ -295,6 +307,16 @@ func (s *MediaLibraryService) Create(ctx context.Context, actor Actor, input Med
 	if err != nil {
 		return MediaLibraryDetail{}, err
 	}
+	var source models.Storage
+	if err := s.db.WithContext(ctx).First(&source, record.StorageID).Error; err != nil {
+		return MediaLibraryDetail{}, err
+	}
+	activateQuark := source.Type == models.StorageTypeQuark
+	if activateQuark {
+		if err := ensureCatalogActivation(ctx, s.db, s.catalogCompatibility); err != nil {
+			return MediaLibraryDetail{}, err
+		}
+	}
 	record.StructureStatus = models.MediaLibraryStructurePending
 	transactionErr := s.db.Transaction(func(tx *gorm.DB) error {
 		var maxOrder int
@@ -306,6 +328,22 @@ func (s *MediaLibraryService) Create(ctx context.Context, actor Actor, input Med
 		// replacing them with GORM tag defaults (notably enabled=false).
 		if err := tx.Select("*").Create(&record).Error; err != nil {
 			return err
+		}
+		var storage models.Storage
+		if err := tx.First(&storage, record.StorageID).Error; err != nil {
+			return err
+		}
+		if storage.Type == models.StorageTypeQuark {
+			if !activateQuark {
+				return ErrCatalogFence
+			}
+			var profile models.MediaClassificationProfile
+			if err := tx.First(&profile, record.ProfileID).Error; err != nil {
+				return err
+			}
+			if err := initializeFreshQuarkCatalogTx(tx, record, storage, profile); err != nil {
+				return err
+			}
 		}
 		if err := tx.Create(&models.MediaLibraryStructureAutoState{LibraryID: record.ID, SourceRevision: 1, Status: "pending", UpdatedAt: time.Now().UTC()}).Error; err != nil {
 			return err
@@ -638,6 +676,15 @@ func (s *MediaLibraryService) Scan(ctx context.Context, actor Actor, id uint, mo
 	if !actor.CanResource(authz.PermissionMediaLibrariesScan, models.AuthorizationResourceMediaLibrary, uintID(id)) {
 		return models.MediaLibraryScanRun{}, appError(CodePermissionDenied, "无权扫描媒体库", nil)
 	}
+	if mode == "incremental" || mode == "full" {
+		var storage models.Storage
+		if err := s.db.Table("storages").Select("storages.*").Joins("JOIN media_libraries ON media_libraries.storage_id = storages.id").Where("media_libraries.id = ?", id).Take(&storage).Error; err != nil {
+			return models.MediaLibraryScanRun{}, mediaLibraryNotFound(err)
+		}
+		if storage.Type == models.StorageTypeQuark {
+			return s.requestQuarkObservation(ctx, id, true)
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "incremental":
 		return s.reconcile(ctx, id, "incremental")
@@ -762,7 +809,7 @@ func (s *MediaLibraryService) validateInput(ctx context.Context, id uint, actor 
 		return models.MediaLibrary{}, appError(CodeMediaLibraryPathInvalid, "媒体库相对路径无效", err)
 	}
 	var storage models.Storage
-	if err := s.db.First(&storage, input.StorageID).Error; err != nil || !storage.Enabled || (storage.Type != models.StorageTypeLocal && storage.Type != models.StorageTypePan115) {
+	if err := s.db.First(&storage, input.StorageID).Error; err != nil || !storage.Enabled || (storage.Type != models.StorageTypeLocal && !models.IsNativeCloudStorage(storage.Type)) {
 		return models.MediaLibrary{}, appError(CodeMediaLibraryStorageUnavailable, "来源 Storage 不可用", err)
 	}
 	if storage.Type == models.StorageTypeLocal {
@@ -770,7 +817,7 @@ func (s *MediaLibraryService) validateInput(ctx context.Context, id uint, actor 
 			return models.MediaLibrary{}, appError(CodeMediaLibraryPathInvalid, "媒体库目录不可读或越过 Storage 边界", err)
 		}
 	} else if storage.ConnectionID == nil || s.connections == nil || strings.TrimSpace(input.ProviderRootID) == "" {
-		return models.MediaLibrary{}, appError(CodeMediaLibraryPathInvalid, "115 媒体库目录身份无效", nil)
+		return models.MediaLibrary{}, appError(CodeMediaLibraryPathInvalid, "网盘媒体库目录身份无效", nil)
 	}
 	if storage.Type == models.StorageTypeLocal && (input.STRMEnabled || input.STRMLocalRoot != "") {
 		return models.MediaLibrary{}, appError(CodeInvalidRequest, "本地来源不能启用 STRM 投影", nil)
@@ -782,6 +829,9 @@ func (s *MediaLibraryService) validateInput(ctx context.Context, id uint, actor 
 		}
 	}
 	metadataArtifactsEnabled := storage.Type == models.StorageTypeLocal || input.STRMEnabled
+	if storage.Type == models.StorageTypeQuark && input.UploadSidecars {
+		return models.MediaLibrary{}, appError(CodeInvalidRequest, "夸克旁挂文件当前只生成在本地投影目录", nil)
+	}
 	cloudEmptyCleanupEnabled := input.CloudEmptyCleanupEnabled != nil && *input.CloudEmptyCleanupEnabled
 	if cloudEmptyCleanupEnabled {
 		if storage.Type != models.StorageTypePan115 || storage.ConnectionID == nil || s.connections == nil {
@@ -988,8 +1038,8 @@ func (s *MediaLibraryService) validateInput(ctx context.Context, id uint, actor 
 	default:
 		return models.MediaLibrary{}, appError(CodeInvalidRequest, "媒体库转移方式无效", nil)
 	}
-	if storage.Type == models.StorageTypePan115 && input.TransferMode == models.MediaLibraryTransferSymlink {
-		return models.MediaLibrary{}, appError(CodeInvalidRequest, "115 网盘媒体库不支持软链接入库", nil)
+	if models.IsNativeCloudStorage(storage.Type) && input.TransferMode == models.MediaLibraryTransferSymlink {
+		return models.MediaLibrary{}, appError(CodeInvalidRequest, "网盘媒体库不支持软链接入库", nil)
 	}
 	if input.ConflictPolicy == "" {
 		input.ConflictPolicy = models.MediaLibraryConflictAsk
@@ -1166,6 +1216,19 @@ func (s *MediaLibraryService) detail(record models.MediaLibrary, actors ...Actor
 		return detail, err
 	}
 	detail.MediaLibraryReadiness, err = libraryReadiness(s.db, record.ID)
+	if err == nil && s.observations != nil {
+		var scope models.ProviderObservationScope
+		lookupErr := s.db.Where("library_id = ? AND kind = ? AND enabled = ?", record.ID, "library", true).First(&scope).Error
+		if lookupErr == nil {
+			status, statusErr := s.observations.Status(context.Background(), scope.ID)
+			if statusErr != nil {
+				return detail, statusErr
+			}
+			detail.Synchronization = &status
+		} else if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+			return detail, lookupErr
+		}
+	}
 	return detail, err
 }
 
@@ -1302,6 +1365,11 @@ func (s *MediaLibraryService) RequestReconcile(id uint) {
 }
 
 func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan struct{}, pending *providerChangeAccumulator) {
+	var source models.Storage
+	if s.db.Table("storages").Joins("JOIN media_libraries ON media_libraries.storage_id = storages.id").Where("media_libraries.id = ?", id).Select("storages.*").Take(&source).Error == nil && source.Type == models.StorageTypeQuark {
+		s.superviseQuarkObservation(ctx, id, wake)
+		return
+	}
 	delay := time.Second
 	for {
 		if ctx.Err() != nil {
@@ -1311,9 +1379,26 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 		if s.db.First(&library, id).Error != nil || !library.Enabled {
 			return
 		}
+		var listener MediaLibraryListener
 		if library.BaselineGeneration == 0 {
 			_ = s.setStatus(id, models.MediaLibraryStatusInitializing, "", nil)
-			if _, err := s.reconcile(ctx, id, "initial"); err != nil {
+			var err error
+			if source.Type == models.StorageTypeLocal {
+				// Capture changes during the initial scan. This listener has no
+				// baseline yet, so it drains captured paths without a second full scan.
+				var backend MediaLibraryBackend
+				backend, err = s.backends.Get(source.Type)
+				if err == nil {
+					listener, err = backend.OpenListener(ctx, library, source, wake, pending)
+				}
+			}
+			if err == nil {
+				_, err = s.reconcile(ctx, id, "initial")
+			}
+			if err != nil {
+				if listener != nil {
+					_ = listener.Close()
+				}
 				next := time.Now().UTC().Add(delay)
 				_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
 				if !waitForRetry(ctx, delay) {
@@ -1327,10 +1412,16 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 		_ = s.setStatus(id, models.MediaLibraryStatusAttachingListener, "", nil)
 		var storage models.Storage
 		if s.db.First(&storage, library.StorageID).Error != nil {
+			if listener != nil {
+				_ = listener.Close()
+			}
 			return
 		}
 		backend, err := s.backends.Get(storage.Type)
 		if err != nil {
+			if listener != nil {
+				_ = listener.Close()
+			}
 			next := time.Now().UTC().Add(delay)
 			_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
 			if !waitForRetry(ctx, delay) {
@@ -1339,7 +1430,9 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 			delay = nextRetryDelay(delay)
 			continue
 		}
-		listener, err := backend.OpenListener(ctx, library, storage, wake, pending)
+		if listener == nil {
+			listener, err = backend.OpenListener(ctx, library, storage, wake, pending)
+		}
 		if err != nil {
 			next := time.Now().UTC().Add(delay)
 			_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
@@ -1361,9 +1454,8 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 				continue
 			}
 		}
-		// Listener attachment never authorizes an unscoped catch-up scan.
-		// Provider deliveries are hydrated above; local change scopes remain
-		// explicit failures until their watcher can provide bounded paths.
+		// Cloud deliveries stay scoped. A local listener with an existing
+		// baseline coalesces one recovery scan for the detached interval.
 		_ = s.sweepIngest(ctx, id)
 		_ = s.setStatus(id, models.MediaLibraryStatusListening, "", nil)
 		_ = listener.Run(ctx, func(reconcileCtx context.Context, reason string) error {
@@ -1419,6 +1511,15 @@ func (s *MediaLibraryService) supervise(ctx context.Context, id uint, wake chan 
 		_ = listener.Close()
 		if ctx.Err() != nil {
 			return
+		}
+		if storage.Type == models.StorageTypeLocal {
+			// A closed/broken watcher is reopened, with recovery covering its gap.
+			// Back off even for a clean channel closure to avoid a restart loop.
+			next := time.Now().UTC().Add(delay)
+			_ = s.setStatus(id, models.MediaLibraryStatusInitializationFailed, CodeMediaLibraryScanFailed, &next)
+			if !waitForRetry(ctx, delay) {
+				return
+			}
 		}
 	}
 }
@@ -1974,7 +2075,7 @@ func nextRetryDelay(delay time.Duration) time.Duration {
 	return delay
 }
 
-func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind string) (models.MediaLibraryScanRun, error) {
+func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind string) (observedRun models.MediaLibraryScanRun, scanError error) {
 	started := time.Now()
 	operation := mediaLibraryScanOperation(kind)
 	providerScope, hasProviderScope := providerChangeScopeFromContext(ctx)
@@ -1994,6 +2095,36 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 	if err := s.db.First(&storage, library.StorageID).Error; err != nil {
 		return models.MediaLibraryScanRun{}, err
 	}
+	// Quark has no authoritative life journal or atomic tree snapshot. Every
+	// enumeration request uses the durable observation queue; only verified
+	// operation outputs and observation publications may enter reconciliation.
+	if storage.Type == models.StorageTypeQuark && !isTransferBatch && (!hasProviderScope || providerScope.VerifiedResult == nil) {
+		return s.requestQuarkObservation(ctx, id, true)
+	}
+	ctx = serverlog.WithBusinessFields(ctx, map[string]any{"library_id": id, "library_name": library.Name, "storage_id": storage.ID, "storage_name": storage.Name})
+	recordMediaBusiness(ctx, s.log, operation, "library.scan.start", "start", "started", fmt.Sprintf("开始核对媒体库 %s，扫描方式：%s；先检查当前目录与执行边界，扫描本身不会移动源文件", serverlog.BusinessDisplayName(library.Name), mediaScanKindLabel(kind)), nil)
+	defer func() {
+		fields := map[string]any{"scan_run_id": observedRun.ID, "generation": observedRun.Generation, "duration_ms": time.Since(started).Milliseconds(), "enumerated_count": observedRun.Discovered, "created_count": observedRun.Added, "updated_count": observedRun.Updated, "deleted_count": observedRun.Removed, "matched_count": observedRun.Matched, "unrecognized_count": observedRun.Unrecognized, "cache_hit_count": observedRun.CacheHits, "status": observedRun.Status}
+		outcome, message := "finished", fmt.Sprintf("媒体库扫描阶段结束：发现 %d，新增目录记录 %d，更新 %d，移除目录记录 %d；这些是目录索引变化，不代表对源文件执行移动或删除", observedRun.Discovered, observedRun.Added, observedRun.Updated, observedRun.Removed)
+		if observedRun.Status == "catalog_ready" {
+			outcome, message = "accepted", "基础媒体目录已发布，后台识别、NFO/图片/STRM及媒体服务器刷新分别继续；未宣称后续处理全部完成"
+		}
+		if observedRun.Partial {
+			outcome = "partial"
+			message += "；本轮为受影响范围扫描，不把局部结果当作完整媒体库快照"
+		}
+		if scanError != nil {
+			outcome, message = "failed", "本轮媒体库扫描未完成，保留原目录及执行边界；请结合错误码检查"
+			fields["error_code"] = CodeMediaLibraryScanFailed
+		}
+		if errors.Is(scanError, errMediaLibraryEventReconcileDeferred) || errors.Is(scanError, errProviderChangeScopeUnproven) {
+			outcome, message = "waiting", "扫描范围或写入边界暂不可用，保留待处理事件，不自动扩大为全量扫描"
+		}
+		if ctx.Err() != nil {
+			outcome, message = "cancelled", "媒体库扫描已停止，没有把未完成的扫描当作完整目录发布"
+		}
+		recordMediaBusiness(ctx, s.log, operation, "library.scan.finish", "finish", outcome, message, fields)
+	}()
 	readiness, readinessErr := libraryReadiness(s.db.WithContext(ctx), id)
 	if readinessErr != nil {
 		return models.MediaLibraryScanRun{}, readinessErr
@@ -2052,6 +2183,8 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 	if err := s.db.Create(&run).Error; err != nil {
 		return run, err
 	}
+	ctx = serverlog.WithBusinessFields(ctx, map[string]any{"scan_run_id": run.ID, "generation": generation})
+	recordMediaBusiness(ctx, s.log, operation, "library.scan.enumerate", "enumerating", "started", "开始从已确认的数据源范围枚举媒体和旁挂文件，后续按批处理、发布目录并识别", nil)
 	operation.Event(s.log.Info()).Uint("library_id", id).Uint("scan_run_id", run.ID).Uint64("generation", generation).
 		Str("scan_kind", kind).Str("phase", "enumerating").Msg(operation.Message("开始从数据源枚举媒体"))
 	if hasProviderScope {
@@ -2154,12 +2287,15 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 				if err := persistProviderPathsTx(tx, current, currentStorage, result, run.StartedAt, run.ID); err != nil {
 					return err
 				}
-				return tx.Save(&run).Error
+				if err := tx.Save(&run).Error; err != nil {
+					return err
+				}
+				return commitProviderObservationContextTx(ctx, tx)
 			})
 		}
 	}
 	if versionedScan {
-		published, err := s.publishCatalogScan(ctx, library, storage, profile, run, result, storage.Type == models.StorageTypePan115 && s.queue != nil && !isTransferBatch && !hasProviderScope, s.catalogScanCommit)
+		published, err := s.publishCatalogScan(ctx, library, storage, profile, run, result, storage.Type == models.StorageTypePan115 && s.queue != nil && !isTransferBatch && !hasProviderScope, providerObservationScanCommit(ctx, s.catalogScanCommit))
 		if err != nil {
 			return s.failFastScanPersistence(run, operation, started, mediaLibraryPersistenceStageEntries, err)
 		}
@@ -2184,6 +2320,7 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 	}
 	units := medialibrary.GroupRecognitionUnits(result.Files)
 	recognitionStarted := time.Now()
+	recordMediaBusiness(ctx, s.log, serverlog.OperationMediaRecognition, "library.recognition.start", "recognition", "started", fmt.Sprintf("枚举结果已按媒体包归组，本轮需要核对 %d 个作品单元；优先复用可信缓存", len(units)), map[string]any{"total_count": len(units)})
 	serverlog.OperationMediaRecognition.Event(s.log.Info()).Uint("library_id", id).Uint("scan_run_id", run.ID).Int("unit_count", len(units)).Msg(serverlog.OperationMediaRecognition.Message("开始"))
 	var recognitionErr error
 	var recognizedUnits []mediaLibraryRecognizedUnit
@@ -2222,6 +2359,7 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 		}
 	}
 	serverlog.OperationMediaRecognition.Event(s.log.Info()).Uint("library_id", id).Uint("scan_run_id", run.ID).Int("unit_count", len(units)).Int("matched", run.Matched).Int("unrecognized", run.Unrecognized).Int("cache_hits", run.CacheHits).Int("recognition_failed", run.RecognitionFailed).Int64("duration_ms", time.Since(recognitionStarted).Milliseconds()).Msg(serverlog.OperationMediaRecognition.Message("完成"))
+	recordMediaBusiness(ctx, s.log, serverlog.OperationMediaRecognition, "library.recognition.finish", "recognition", "confirmed", fmt.Sprintf("媒体身份核对结束：匹配 %d，未识别 %d，缓存复用 %d，识别错误 %d；接下来提交媒体目录，尚未确认产物生成", run.Matched, run.Unrecognized, run.CacheHits, run.RecognitionFailed), map[string]any{"matched_count": run.Matched, "unrecognized_count": run.Unrecognized, "cache_hit_count": run.CacheHits, "failed_count": run.RecognitionFailed, "duration_ms": time.Since(recognitionStarted).Milliseconds()})
 	run.Discovered = len(result.Files)
 	run.Partial = result.Partial
 	finished = time.Now().UTC()
@@ -2470,6 +2608,9 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 		run.Phase = "completed"
 		run.CatalogPublishedAt = &finished
 		run.FinishedAt = &finished
+		if err := stampAcquisitionPublicationTx(tx, &run); err != nil {
+			return err
+		}
 		if run.Partial && s.artifacts != nil {
 			if err := freezeBatchArtifactCheckpointTx(tx, &run); err != nil {
 				return err
@@ -2498,7 +2639,7 @@ func (s *MediaLibraryService) reconcile(ctx context.Context, id uint, kind strin
 			}
 			committedChange = change
 		}
-		return nil
+		return commitProviderObservationContextTx(ctx, tx)
 	})
 	if transactionErr != nil {
 		finished := time.Now().UTC()

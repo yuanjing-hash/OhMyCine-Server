@@ -14,6 +14,15 @@ export interface TransferStats {
   completed_today: number
 }
 
+export interface TransferTargetCheck {
+  version: number
+  reason: string
+  complete: boolean
+  name_matches?: number
+  size_matches?: number
+  identical_matches?: number
+}
+
 export interface TransferSummary {
   id: string
   owner_id: number
@@ -43,7 +52,17 @@ export interface TransferSummary {
   remote_phase?: string
   remote_status?: string
   remote_progress?: number | null
+  remote_transferred_bytes?: number | null
+  remote_total_bytes?: number | null
+  remote_upload_speed_bps?: number | null
+  remote_sampled_at?: string | null
   remote_error_code?: string
+  remote_target_check?: TransferTargetCheck | null
+  can_retry_import?: boolean
+  retry_import_hint?: string
+  upload_retry_allowed?: boolean
+  upload_retry_version?: number
+  recovery_pending?: boolean
   route_kind: DownloadRouteKind
   transfer_mode: TransferMode
   conflict_policy: 'ask' | 'overwrite' | 'skip' | 'rename'
@@ -150,6 +169,7 @@ const remotePhaseLabels: Record<string, string> = {
   verifying_remote_files: '节点核验下载文件',
   waiting_server_plan: '节点等待 Server 规划',
   pulling_source: '节点拉取来源文件',
+  hashing_source: '节点校验源文件',
   uploading_target: '节点上传目标网盘',
   verifying_target: '节点核验目标文件',
   waiting_node: '等待节点恢复',
@@ -163,7 +183,44 @@ export function transferExecutionLabel(item: TransferSummary): string {
 
 export function remoteTransferPhaseLabel(item: TransferSummary): string {
   if (item.execution_location !== 'node') return ''
+  if (isTransferTargetCheckPending(item)) return '等待核对旧上传结果'
+  if (item.recovery_pending) return '原上传尚未确认完成，若未自动恢复，请管理员核对原任务与节点状态'
   return remotePhaseLabels[item.remote_phase || ''] || (item.remote_phase ? `节点阶段 · ${item.remote_phase}` : '节点等待调度')
+}
+
+function isTransferTargetCheckPending(item: TransferSummary): boolean {
+  const check = item.remote_target_check?.version === 1 ? item.remote_target_check : null
+  if (check?.reason === 'target_verified') return false
+  return item.execution_location === 'node' && item.phase !== 'completed' && !['failed', 'cancelled'].includes(item.job_status)
+    && (Object.hasOwn(targetCheckReasons, check?.reason || '') || item.remote_error_code === 'node_reconciliation_required')
+}
+
+const targetCheckReasons: Record<string, string> = {
+  parent_unresolved: '目标目录尚未确认，无法核对旧上传结果',
+  listing_incomplete: '目标目录读取尚未完成，旧上传结果仍未确认',
+  target_missing: '尚未发现符合原计划的目标文件',
+  digest_missing: '目标文件缺少可用的内容校验，尚不能确认旧上传结果',
+  digest_mismatch: '目标文件的内容校验与原文件不符，旧上传结果仍未确认',
+  multiple_matches: '发现多项可能匹配的目标文件，无法唯一确认旧上传结果',
+}
+
+export function transferTargetCheckSummary(item: TransferSummary) {
+  if (item.execution_location !== 'node') return null
+  const check = item.remote_target_check?.version === 1 ? item.remote_target_check : null
+  const pending = isTransferTargetCheckPending(item)
+  if (!pending && check?.reason !== 'target_verified') return null
+  const counts: string[] = []
+  for (const [value, label] of [[check?.name_matches, '同名'], [check?.size_matches, '大小相符'], [check?.identical_matches, '内容相符']] as const) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) counts.push(`${label} ${value} 项`)
+  }
+  const retryAt = Date.parse(item.retry_at || '')
+  return {
+    reason: check?.reason === 'target_verified' ? '目标文件核对通过'
+      : Object.hasOwn(targetCheckReasons, check?.reason || '') ? targetCheckReasons[check!.reason] : '旧上传结果尚未确认，正在等待目标核对',
+    complete: check?.complete,
+    counts: counts.join(' · '),
+    retryAt: pending && item.job_status === 'retry_wait' && Number.isFinite(retryAt) ? item.retry_at : null,
+  }
 }
 
 export type TransferDeletionScope = 'record_only' | 'record_and_source' | 'record_and_library' | 'record_source_and_library'
@@ -202,8 +259,9 @@ export const transferDeletionLabels: Record<TransferDeletionScope, string> = {
   record_source_and_library: '删除转移记录、源文件和媒体库文件',
 }
 
-export function transferIdentityLabel(item: TransferSummary): string {
-  if (item.identity_locked || item.identity_source === 'manual') return `人工锁定 · r${item.identity_revision}`
+export function transferIdentityLabel(item: Pick<TransferSummary, 'identity_locked' | 'identity_source' | 'identity_status' | 'identity_revision'>): string {
+  if (item.identity_source === 'manual' && item.identity_locked) return `人工锁定 · r${item.identity_revision}`
+  if (item.identity_locked || item.identity_source === 'manual') return `身份待核实 · r${item.identity_revision}`
   if (item.identity_source === 'ai') return `AI 辅助 · r${item.identity_revision}`
   if (item.identity_status === 'local_provisional') return `本地暂定 · r${item.identity_revision}`
   if (item.identity_status === 'provisional') return `自动暂定 · r${item.identity_revision}`
@@ -212,6 +270,8 @@ export function transferIdentityLabel(item: TransferSummary): string {
 }
 
 export function transferStatusClass(item: TransferSummary): string {
+  if (isTransferTargetCheckPending(item)) return 'status-chip status-chip--warning'
+  if (item.recovery_pending) return 'status-chip status-chip--warning'
   if (item.job_status === 'failed') return 'status-chip status-chip--error'
   if (item.job_status === 'waiting_user_action' || item.job_status === 'retry_wait' || item.job_status === 'paused' || item.job_status === 'cancelled') return 'status-chip status-chip--warning'
   if (item.phase === 'failed' && item.job_status !== 'queued' && item.job_status !== 'running') return 'status-chip status-chip--error'
@@ -220,11 +280,14 @@ export function transferStatusClass(item: TransferSummary): string {
 }
 
 export function transferStatusLabel(item: TransferSummary): string {
-  if (item.job_status === 'waiting_user_action') return '等待冲突处理'
-  if (item.job_status === 'retry_wait') return '等待自动重试'
   if (item.job_status === 'paused') return '已暂停'
   if (item.job_status === 'cancelled') return '已取消'
   if (item.job_status === 'failed') return '整理失败'
+  if (item.job_status === 'waiting_user_action' && item.upload_retry_allowed) return '等待重新尝试上传'
+  if (isTransferTargetCheckPending(item)) return '等待核对旧上传结果'
+  if (item.recovery_pending) return '等待核对原上传'
+  if (item.job_status === 'waiting_user_action') return '等待冲突处理'
+  if (item.job_status === 'retry_wait') return '等待自动重试'
   if (item.phase === 'failed' && item.job_status === 'queued') return '等待重试'
   if (item.phase === 'failed' && item.job_status === 'running') return '整理处理中'
   if (item.phase === 'failed') return '整理失败'
@@ -236,8 +299,30 @@ export function formatTransferProgress(item: TransferSummary): string {
   return `${item.processed_files} / ${item.total_files}`
 }
 
+export function transferUploadMetrics(item: TransferSummary, now: number) {
+  const transferred = measuredValue(item.remote_transferred_bytes)
+  const total = measuredValue(item.remote_total_bytes)
+  const sampledAt = Date.parse(item.remote_sampled_at || '')
+  const age = now - sampledAt
+  const sampleState = !Number.isFinite(age) || age < 0 ? 'unknown' : age > 15_000 ? 'stale' : 'fresh'
+  const uploading = item.remote_phase === 'uploading_target' && !item.recovery_pending && !isTransferTargetCheckPending(item) && !['paused', 'cancelled', 'failed', 'completed'].includes(item.job_status)
+  return {
+    transferred,
+    total,
+    percentage: transferred !== null && total !== null && total > 0 && transferred <= total ? transferred / total * 100 : null,
+    speed: uploading && sampleState === 'fresh' ? measuredValue(item.remote_upload_speed_bps) : null,
+    sampledAt: sampleState === 'unknown' ? null : item.remote_sampled_at,
+    sampleState,
+  }
+}
+
+function measuredValue(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
 export function transferPhaseDescription(item: TransferSummary): string {
   if (item.phase !== 'risk_backoff') return transferPhaseLabels[item.phase] ?? '正在处理'
+  if (['failed', 'cancelled', 'completed', 'paused'].includes(item.job_status)) return '115 接口曾触发风控'
   if (!item.retry_at) return '115 接口触发风控，等待安全重试'
   const seconds = Math.max(0, Math.ceil((new Date(item.retry_at).getTime() - Date.now()) / 1000))
   return `115 风控退避，预计 ${seconds} 秒后重试`
@@ -251,10 +336,11 @@ export const confirmTransferDeletion = (id: string, token: string, signal?: Abor
 export const retargetCompletedImport = (downloadTaskID: string, mediaLibraryID: number) => api(`/api/v1/downloads/${encodeURIComponent(downloadTaskID)}/import-target`, { method: 'PUT', body: JSON.stringify({ media_library_id: mediaLibraryID }) })
 
 export function canRetargetTransfer(item: TransferSummary): boolean {
-  return item.job_status === 'failed' && item.phase === 'failed' && item.processed_files === 0 && item.cleanup_removed === 0 && item.cleanup_status === 'pending'
+  return !item.retry_import_hint && item.job_status === 'failed' && item.phase === 'failed' && item.processed_files === 0 && item.cleanup_removed === 0 && item.cleanup_status === 'pending'
 }
 
 export function canDeleteTransferRecord(item: TransferSummary): boolean {
+  if (item.recovery_pending || isTransferTargetCheckPending(item)) return false
   return item.job_status === 'failed' || item.job_status === 'cancelled' || item.job_status === 'completed'
 }
 

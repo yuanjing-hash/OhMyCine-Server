@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"time"
@@ -35,6 +36,8 @@ type catalogScanBaseline struct {
 	recognitions          []models.MediaLibraryRecognition
 	assets                []models.MediaLibrarySourceAsset
 	protectedRecognitions map[uint]bool
+	restoredEntries       map[uint]bool
+	restoredRecognitions  map[uint]bool
 }
 
 func (s *MediaLibraryService) catalogScanVersioned(ctx context.Context, libraryID uint) (bool, error) {
@@ -193,7 +196,10 @@ func (s *MediaLibraryService) commitCatalogScan(ctx context.Context, candidate m
 			if err := validateProviderDeletionScopeTx(ctx, tx, library, models.Storage{}); err != nil {
 				return err
 			}
-			return s.validateCatalogScanRunTx(tx, library.ID, *run)
+			if err := s.validateCatalogScanRunTx(tx, library.ID, *run); err != nil {
+				return err
+			}
+			return captureQuarkObservationRecoveryTx(ctx, tx, library, run)
 		})
 		if err != nil {
 			return err
@@ -205,6 +211,9 @@ func (s *MediaLibraryService) commitCatalogScan(ctx context.Context, candidate m
 			return err
 		}
 		candidate.State, candidate.PublishedRevision = "published", revision
+		if err := revokeQuarkObservationSTRMTx(ctx, tx, library, run, artifactChanges); err != nil {
+			return err
+		}
 		return s.finishCatalogScanTx(tx, profile, run, CatalogScanPublication{Candidate: &candidate, Head: head, MetadataChanged: metadataChanged, ArtifactChanges: artifactChanges}, hook)
 	})
 }
@@ -259,6 +268,9 @@ func (s *MediaLibraryService) finishCatalogScanTx(tx *gorm.DB, profile models.Me
 	run.Status, run.Phase, run.CatalogPublishedAt, run.FinishedAt = "success", "completed", &finished, &finished
 	if run.RecognitionTotal > 0 {
 		run.Status, run.Phase, run.FinishedAt = "catalog_ready", "recognition_queued", nil
+	}
+	if err := stampAcquisitionPublicationTx(tx, run); err != nil {
+		return err
 	}
 	publication.Run = *run
 	libraryUpdates := map[string]any{"last_scan_at": finished, "last_successful_scan_at": finished, "profile_revision": profile.Revision, "reclassification_due": false, "status_error_code": "", "next_retry_at": nil}
@@ -339,6 +351,7 @@ func (s *MediaLibraryService) publishCatalogScan(ctx context.Context, library mo
 	}
 	operation := mediaLibraryScanOperation(run.Kind)
 	for attempt := 0; attempt < 3; attempt++ {
+		ctx := context.WithValue(ctx, mediaScanSamplesKey{}, &mediaScanSamples{})
 		if err := ctx.Err(); err != nil {
 			return run, err
 		}
@@ -371,6 +384,12 @@ func (s *MediaLibraryService) publishCatalogScan(ctx context.Context, library mo
 			baseline, err = s.loadCatalogScanBaseline(ctx, library.ID)
 		}
 		if err != nil {
+			return run, err
+		}
+		if err = appendObservationRecoveryBaseline(ctx, s.catalogStore.readDB, library.ID, &baseline); err != nil {
+			if errors.Is(err, ErrCatalogFence) {
+				continue
+			}
 			return run, err
 		}
 		if err := s.catalogScanProgress(ctx, run.ID, "running", map[string]any{"phase": "preparing", "discovered": len(input.Files), "partial": input.Partial}); err != nil {
@@ -412,6 +431,9 @@ func (s *MediaLibraryService) publishCatalogScan(ctx context.Context, library mo
 			if errors.Is(err, ErrCatalogFence) {
 				continue
 			}
+			if err == nil {
+				recordMediaBusiness(ctx, s.log, operation, "library.catalog.unchanged", "publishing", "reused", "受影响范围与已发布目录一致，复用现有目录版本；后续工作按已有调度处理，没有为日志重复枚举数据源", map[string]any{"library_id": library.ID, "scan_run_id": run.ID, "enumerated_count": preparedRun.Enumerated})
+			}
 			return preparedRun, err
 		}
 		if err == nil {
@@ -428,7 +450,9 @@ func (s *MediaLibraryService) publishCatalogScan(ctx context.Context, library mo
 			err = s.commitCatalogScan(ctx, candidate, token, library, profile, &preparedRun, metadataChanged, artifactChanges, hook)
 		}
 		if err == nil {
+			s.recordCatalogScanSamples(ctx, preparedRun)
 			operation.Event(s.log.Info()).Uint("library_id", library.ID).Uint("scan_run_id", run.ID).Str("phase", preparedRun.Phase).Int("added", preparedRun.Added).Int("updated", preparedRun.Updated).Int("removed", preparedRun.Removed).Int("recognition_total", preparedRun.RecognitionTotal).Msg(operation.Message("新目录已原子发布，后续工作由持久记录接续"))
+			recordMediaBusiness(ctx, s.log, operation, "library.catalog.published", "publishing", "confirmed", fmt.Sprintf("媒体目录已原子发布：新增 %d，更新 %d，移除索引 %d；待后台识别 %d 个单元，未把后续 NFO/图片/STRM生成或刷新当成已完成", preparedRun.Added, preparedRun.Updated, preparedRun.Removed, preparedRun.RecognitionTotal), map[string]any{"library_id": library.ID, "created_count": preparedRun.Added, "updated_count": preparedRun.Updated, "deleted_count": preparedRun.Removed, "total_count": preparedRun.RecognitionTotal, "scan_run_id": preparedRun.ID})
 			return preparedRun, nil
 		}
 		abandonCatalogScan(s.catalogStore, candidate.ID, token)
@@ -585,19 +609,23 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 				applyRecognitionEpisodeHints(&entry, item.Result, len(unit.Files) == 1)
 			}
 		}
-		changed := !exists || old.RelativePath != entry.RelativePath || old.ProviderID != entry.ProviderID || old.Size != entry.Size || !old.ModifiedAt.Equal(entry.ModifiedAt) || !sameOptional(old.RecognitionID, entry.RecognitionID) || mediaLibraryEntryProjectionChanged(old, entry)
-		if !exists {
+		// A recovery envelope preserves identity/metadata, but is not an entry
+		// in the current head. Even identical bytes/path must restore its fact.
+		restored := baseline.restoredEntries[old.ID]
+		changed := !exists || restored || old.RelativePath != entry.RelativePath || old.ProviderID != entry.ProviderID || old.Size != entry.Size || !old.ModifiedAt.Equal(entry.ModifiedAt) || !sameOptional(old.RecognitionID, entry.RecognitionID) || mediaLibraryEntryProjectionChanged(old, entry)
+		if !exists || restored {
 			run.Added++
 		} else if changed {
 			run.Updated++
 		}
 		action := "unchanged"
-		if !exists {
+		if !exists || restored {
 			action = "added"
 		} else if changed {
 			action = "updated"
 		}
 		logFastScanMediaAction(s.log, mediaLibraryScanOperation(run.Kind), *run, "preparing", action, entry.Title, entry.MediaType)
+		observeCatalogScanSample(ctx, action, entry.Title, entry.MediaType)
 		if candidate.Kind == "delta" && !changed {
 			continue
 		}
@@ -607,7 +635,7 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 		// rebind still has to update the managed manifest. Recognition identity
 		// changes also retire/rebind the exact old/new metadata families. Pure
 		// size/mtime changes intentionally remain outside the artifact workset.
-		entryChanged = append(entryChanged, !exists || old.RelativePath != entry.RelativePath || old.ProviderID != entry.ProviderID || !sameOptional(old.RecognitionID, entry.RecognitionID))
+		entryChanged = append(entryChanged, !exists || restored || old.RelativePath != entry.RelativePath || old.ProviderID != entry.ProviderID || !sameOptional(old.RecognitionID, entry.RecognitionID))
 		entryBeforeRecognition = append(entryBeforeRecognition, cloneUint(old.RecognitionID))
 		requests = append(requests, CatalogIdentityRequest{Kind: "entry", SourceKey: file.RelativePath, ExistingID: old.ID, ProviderID: file.ProviderID})
 	}
@@ -635,6 +663,7 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 		if !result.Partial || deleted[old.ProviderID] {
 			run.Removed++
 			logFastScanMediaAction(s.log, mediaLibraryScanOperation(run.Kind), *run, "preparing", "removed", old.Title, old.MediaType)
+			observeCatalogScanSample(ctx, "removed", old.Title, old.MediaType)
 			if candidate.Kind == "delta" {
 				fact := models.CatalogEntryFact{MediaLibraryEntry: old, Tombstone: true}
 				facts.Entries = append(facts.Entries, fact)
@@ -652,9 +681,10 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 			continue
 		}
 		before := oldRecognitions[record.ID]
-		changed := before.ID == 0 || mediaLibraryRecognitionArtifactChanged(before, record)
+		restored := baseline.restoredRecognitions[record.ID]
+		changed := before.ID == 0 || restored || mediaLibraryRecognitionArtifactChanged(before, record)
 		before.LastGeneration, before.UpdatedAt = record.LastGeneration, record.UpdatedAt
-		if candidate.Kind == "base" || !reflect.DeepEqual(before, record) {
+		if candidate.Kind == "base" || restored || !reflect.DeepEqual(before, record) {
 			facts.Recognitions = append(facts.Recognitions, CatalogRecognitionFromLegacy(record))
 		}
 		if changed {
@@ -667,7 +697,9 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 			if !survivingRecognitions[record.ID] {
 				guard := deletedRecognitionScope{RecognitionID: record.ID, RecognitionIDs: []uint{record.ID}, TMDBID: record.TMDBID, MediaType: record.MediaType}
 				for _, entry := range baseline.entries {
-					if entry.RecognitionID != nil && *entry.RecognitionID == record.ID && entry.WorkKey != "" { guard.WorkKeys = append(guard.WorkKeys, entry.WorkKey) }
+					if entry.RecognitionID != nil && *entry.RecognitionID == record.ID && entry.WorkKey != "" {
+						guard.WorkKeys = append(guard.WorkKeys, entry.WorkKey)
+					}
 				}
 				deletedWorkGuards = append(deletedWorkGuards, guard)
 				if candidate.Kind == "delta" {
@@ -678,7 +710,9 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 				artifactChanges.Recognitions = append(artifactChanges.Recognitions, record.ID)
 			}
 		}
-		if err := freezeDeletedWorkGuards(run, deletedWorkGuards); err != nil { return facts, false, artifactChanges, err }
+		if err := freezeDeletedWorkGuards(run, deletedWorkGuards); err != nil {
+			return facts, false, artifactChanges, err
+		}
 	}
 	assetFacts, assetChanges, err := s.prepareCatalogScanAssets(ctx, candidate, token, library, storage, run, result, baseline.assets, deleted, now)
 	if err != nil {
@@ -691,7 +725,9 @@ func (s *MediaLibraryService) prepareCatalogScanFacts(ctx context.Context, candi
 		return facts, false, artifactChanges, manifestErr
 	}
 	artifactChanges.Manifests = append(artifactChanges.Manifests, manifestIDs...)
-	if err := freezeCloudCleanupDirectoriesTx(s.catalogStore.readDB.WithContext(ctx), run, result.DeletedProviderIDs); err != nil { return facts, false, artifactChanges, err }
+	if err := freezeCloudCleanupDirectoriesTx(s.catalogStore.readDB.WithContext(ctx), run, result.DeletedProviderIDs); err != nil {
+		return facts, false, artifactChanges, err
+	}
 	run.Persisted = len(facts.Entries) + len(facts.Recognitions) + len(facts.SourceAssets)
 	if candidate.Kind == "delta" && (run.Persisted > CatalogMaxDeltaRows || catalogBatchSize(facts) > CatalogMaxDeltaBytes) {
 		return facts, false, artifactChanges, ErrCatalogBudget

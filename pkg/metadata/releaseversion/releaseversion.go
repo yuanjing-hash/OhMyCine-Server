@@ -9,6 +9,8 @@ import (
 const (
 	tokenStart = `(?:^|[. _\-\[\](){}【】（）])`
 	tokenEnd   = `(?:$|[. _\-\[\](){}【】（）])`
+	// DTSExpression keeps recognition tokenization aligned with release labels.
+	DTSExpression = `dts(?:[. _-]?hd(?:[. _-]?(?:ma|hra?))?|[. _:-]?x|[. _-]?(?:es|96[. _/-]?24|express))?`
 )
 
 type labeledPattern struct {
@@ -73,26 +75,44 @@ var (
 		{label: "10bit", pattern: token(`10[. _-]?bit`)},
 		{label: "8bit", pattern: token(`8[. _-]?bit`)},
 	}
-	audioPatterns = []labeledPattern{
+	dtsPatterns = []labeledPattern{
+		{label: "DTS-X", pattern: token(`dts[. _:-]?x`)},
 		{label: "DTS-HD MA", pattern: token(`dts[. _-]?hd[. _-]?ma`)},
 		{label: "DTS-HD HRA", pattern: token(`dts[. _-]?hd[. _-]?hra`)},
-		{label: "DTS-X", pattern: token(`dts[. _-]?x`)},
+		{label: "DTS-HD HR", pattern: token(`dts[. _-]?hd[. _-]?hr`)},
+		{label: "DTS-ES", pattern: token(`dts[. _-]?es`)},
+		{label: "DTS 96-24", pattern: token(`dts[. _-]?96[. _/-]?24`)},
+		{label: "DTS Express", pattern: token(`dts[. _-]?express`)},
 		{label: "DTS-HD", pattern: token(`dts[. _-]?hd`)},
+		{label: "DTS", pattern: token(`dts(?:[. _-]?[2567]\.[01])?`)},
+	}
+	audioPatterns = append(append([]labeledPattern(nil), dtsPatterns[:len(dtsPatterns)-1]...), []labeledPattern{
 		{label: "TrueHD", pattern: token(`true[. _-]?hd(?:[. _-]?[257]\.[01])?`)},
 		{label: "DDP", pattern: token(`(?:ddp|dd\+|e[. _-]?ac[. _-]?3)(?:[. _-]?[257]\.[01])?`)},
 		{label: "AC3", pattern: token(`(?:ac[. _-]?3|dd)(?:[. _-]?[257]\.[01])?`)},
-		{label: "DTS", pattern: token(`dts(?:[. _-]?[257]\.[01])?`)},
+		{label: "DTS", pattern: token(`dts(?:[. _-]?[2567]\.[01])?`)},
 		{label: "AAC", pattern: token(`aac(?:[. _-]?[257]\.[01])?`)},
 		{label: "FLAC", pattern: token(`flac`)},
 		{label: "PCM", pattern: token(`l?pcm`)},
 		{label: "MP3", pattern: token(`mp3`)},
-	}
+	}...)
 	atmosPattern   = token(`atmos`)
-	channelPattern = regexp.MustCompile(`(?i)(?:^|[. _\-]|ddp|aac|truehd|dts|ac3)([257]\.[01])(?:$|[. _\-\[\](){}])`)
+	channelPattern = regexp.MustCompile(`(?i)(?:^|[. _\-]|ddp|aac|truehd|dts|ac3)([2567]\.[01])(?:$|[. _\-\[\](){}])`)
 )
 
 func token(expression string) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)` + tokenStart + `(?:` + expression + `)` + tokenEnd)
+}
+
+// DTSProfile returns the most specific recognized DTS label without channel
+// layout. It accepts filename and recognition tokens and never returns slashes.
+func DTSProfile(value string) string {
+	for _, candidate := range dtsPatterns {
+		if candidate.pattern.MatchString(value) {
+			return candidate.label
+		}
+	}
+	return ""
 }
 
 // Parse extracts a conservative, provider-neutral release version label from

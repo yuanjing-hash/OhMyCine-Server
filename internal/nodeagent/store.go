@@ -96,6 +96,24 @@ func (s *Store) migrate(ctx context.Context) error {
 			`CREATE TABLE http_request_nonces (nonce TEXT PRIMARY KEY, expires_at DATETIME NOT NULL)`,
 			`CREATE INDEX idx_http_request_nonces_expiry ON http_request_nonces(expires_at)`,
 		}},
+		{8, []string{
+			`CREATE TABLE cloud_operation_receipts (paired_server_id TEXT NOT NULL, operation_key TEXT NOT NULL, receipt_id TEXT NOT NULL, revision INTEGER NOT NULL, binding TEXT NOT NULL, ciphertext BLOB NOT NULL, PRIMARY KEY(paired_server_id,operation_key,receipt_id))`,
+		}},
+		{9, []string{
+			`CREATE TABLE managed_download_selections(paired_server_id TEXT NOT NULL,downloader_id TEXT NOT NULL,task_id TEXT NOT NULL,provider_task_id TEXT NOT NULL,binding_json TEXT NOT NULL,PRIMARY KEY(paired_server_id,downloader_id,task_id))`,
+		}},
+		{10, []string{
+			`CREATE TABLE managed_download_groups(paired_server_id TEXT NOT NULL,downloader_id TEXT NOT NULL,group_id TEXT NOT NULL,configuration_scope TEXT NOT NULL,workspace TEXT NOT NULL,provider_task_id TEXT NOT NULL DEFAULT '',snapshot_json TEXT NOT NULL,epoch INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot_digest TEXT NOT NULL,cleanup_state TEXT NOT NULL DEFAULT '',cleanup_key TEXT NOT NULL DEFAULT '',cleanup_digest TEXT NOT NULL DEFAULT '',lease_owner TEXT NOT NULL DEFAULT '',lease_until DATETIME,PRIMARY KEY(paired_server_id,downloader_id,group_id))`,
+			`CREATE UNIQUE INDEX idx_managed_group_provider ON managed_download_groups(paired_server_id,downloader_id,provider_task_id) WHERE provider_task_id<>'' AND cleanup_state<>'completed'`,
+			`CREATE TABLE managed_download_group_refs(paired_server_id TEXT NOT NULL,downloader_id TEXT NOT NULL,task_id TEXT NOT NULL,group_id TEXT NOT NULL,binding_json TEXT NOT NULL,node_local_root TEXT NOT NULL,PRIMARY KEY(paired_server_id,downloader_id,task_id))`,
+		}},
+		{11, []string{
+			`ALTER TABLE operations ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''`,
+		}},
+		{12, []string{
+			`ALTER TABLE storage_source_runs ADD COLUMN cloud_offline_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE storage_source_runs ADD COLUMN offline_stop_state TEXT NOT NULL DEFAULT ''`,
+		}},
 	}
 	for _, migration := range migrations {
 		var applied int
@@ -241,7 +259,7 @@ func (s *Store) UpdateActionReceipt(ctx context.Context, serverID, requestID str
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE provider_receipts SET status='started',response_json=?,error_code='',updated_at=? WHERE request_id=? AND paired_server_id=?`, string(raw), now.UTC(), requestID, serverID)
+	result, err := s.db.ExecContext(ctx, `UPDATE provider_receipts SET status='started',response_json=?,error_code='',updated_at=? WHERE request_id=? AND paired_server_id=? AND status<>'completed'`, string(raw), now.UTC(), requestID, serverID)
 	if err != nil {
 		return err
 	}
@@ -443,9 +461,9 @@ func (s *Store) OperationTaskMatches(ctx context.Context, serverID, key, taskID 
 // persisted lease is valid. Callers use it immediately before starting each
 // privileged provider mutation instead of trusting a previously decoded plan.
 func (s *Store) ActiveOperationPlan(ctx context.Context, serverID, key, digest string, now time.Time) (nodeprotocol.OperationPlan, error) {
-	var raw, storedDigest, storedServer, status string
+	var raw, storedDigest, storedServer, status, superseded string
 	var leaseExpiresAt time.Time
-	err := s.db.QueryRowContext(ctx, `SELECT paired_server_id,plan_digest,plan_json,status,lease_expires_at FROM operations WHERE operation_key=?`, key).Scan(&storedServer, &storedDigest, &raw, &status, &leaseExpiresAt)
+	err := s.db.QueryRowContext(ctx, `SELECT paired_server_id,plan_digest,plan_json,status,lease_expires_at,superseded_by FROM operations WHERE operation_key=?`, key).Scan(&storedServer, &storedDigest, &raw, &status, &leaseExpiresAt, &superseded)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && storedServer != serverID {
 		return nodeprotocol.OperationPlan{}, ErrOperationNotFound
 	}
@@ -455,7 +473,7 @@ func (s *Store) ActiveOperationPlan(ctx context.Context, serverID, key, digest s
 	if storedDigest != digest {
 		return nodeprotocol.OperationPlan{}, ErrPlanConflict
 	}
-	if !leaseExpiresAt.After(now) || status == nodeprotocol.OperationCompleted || status == nodeprotocol.OperationFailed || status == nodeprotocol.OperationCancelled {
+	if superseded != "" || !leaseExpiresAt.After(now) || status == nodeprotocol.OperationCompleted || status == nodeprotocol.OperationFailed || status == nodeprotocol.OperationCancelled {
 		return nodeprotocol.OperationPlan{}, ErrLeaseConflict
 	}
 	var plan nodeprotocol.OperationPlan
@@ -528,7 +546,7 @@ func (s *Store) RenewLease(ctx context.Context, serverID, key, digest string, ep
 	if epoch == 0 || expiresAt.IsZero() || expiresAt.After(now.Add(15*time.Minute)) {
 		return nodeprotocol.OperationResponse{}, ErrLeaseConflict
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE operations SET lease_epoch=?,lease_expires_at=?,revision=revision+1,updated_at=? WHERE operation_key=? AND paired_server_id=? AND plan_digest=? AND lease_epoch<=? AND status NOT IN (?,?,?)`, epoch, expiresAt.UTC(), now.UTC(), key, serverID, digest, epoch, nodeprotocol.OperationCompleted, nodeprotocol.OperationFailed, nodeprotocol.OperationCancelled)
+	result, err := s.db.ExecContext(ctx, `UPDATE operations SET lease_epoch=?,lease_expires_at=?,revision=revision+1,updated_at=? WHERE operation_key=? AND paired_server_id=? AND plan_digest=? AND lease_epoch<=? AND superseded_by='' AND status NOT IN (?,?,?)`, epoch, expiresAt.UTC(), now.UTC(), key, serverID, digest, epoch, nodeprotocol.OperationCompleted, nodeprotocol.OperationFailed, nodeprotocol.OperationCancelled)
 	if err != nil {
 		return nodeprotocol.OperationResponse{}, err
 	}
@@ -537,6 +555,43 @@ func (s *Store) RenewLease(ctx context.Context, serverID, key, digest string, ep
 		return nodeprotocol.OperationResponse{}, ErrLeaseConflict
 	}
 	return s.Get(ctx, serverID, key)
+}
+
+// StopLease shortens the original lease without increasing its epoch. A late
+// old stop cannot cancel or expire a renewed execution's authority.
+func (s *Store) StopLease(ctx context.Context, serverID, key string, input nodeprotocol.OperationStopRequest, now time.Time) (nodeprotocol.OperationResponse, error) {
+	if input.LeaseEpoch == 0 || !nodeprotocol.ValidDigest(input.PlanDigest) {
+		return nodeprotocol.OperationResponse{}, ErrLeaseConflict
+	}
+	query := `UPDATE operations SET lease_expires_at=?,revision=revision+1,updated_at=? WHERE operation_key=? AND paired_server_id=? AND plan_digest=? AND lease_epoch=? AND status NOT IN (?,?,?)`
+	args := []any{now.UTC(), now.UTC(), key, serverID, input.PlanDigest, input.LeaseEpoch, nodeprotocol.OperationCompleted, nodeprotocol.OperationFailed, nodeprotocol.OperationCancelled}
+	if input.Cancel {
+		query = `UPDATE operations SET status=?,phase=?,lease_expires_at=?,revision=revision+1,updated_at=? WHERE operation_key=? AND paired_server_id=? AND plan_digest=? AND lease_epoch=? AND status NOT IN (?,?,?)`
+		args = append([]any{nodeprotocol.OperationCancelled, nodeprotocol.OperationCancelled}, args...)
+	}
+	if input.SealUploadRetry {
+		if input.Cancel {
+			return nodeprotocol.OperationResponse{}, ErrLeaseConflict
+		}
+		query = `UPDATE operations SET superseded_by=?,lease_expires_at=?,revision=revision+1,updated_at=? WHERE operation_key=? AND paired_server_id=? AND plan_digest=? AND lease_epoch=? AND kind=? AND superseded_by IN ('',?) AND status NOT IN (?,?,?)`
+		args = []any{storageUploadRetrySealed, now.UTC(), now.UTC(), key, serverID, input.PlanDigest, input.LeaseEpoch, nodeprotocol.OperationKindStorageUpload, storageUploadRetrySealed, nodeprotocol.OperationCompleted, nodeprotocol.OperationFailed, nodeprotocol.OperationCancelled}
+	}
+	result, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nodeprotocol.OperationResponse{}, err
+	}
+	affected, _ := result.RowsAffected()
+	current, err := s.Get(ctx, serverID, key)
+	if err != nil {
+		return nodeprotocol.OperationResponse{}, err
+	}
+	if current.PlanDigest != input.PlanDigest || current.LeaseEpoch != input.LeaseEpoch {
+		return nodeprotocol.OperationResponse{}, ErrLeaseConflict
+	}
+	if affected != 1 && current.Status != nodeprotocol.OperationCompleted && current.Status != nodeprotocol.OperationFailed && current.Status != nodeprotocol.OperationCancelled {
+		return nodeprotocol.OperationResponse{}, ErrLeaseConflict
+	}
+	return current, nil
 }
 
 func (s *Store) Cancel(ctx context.Context, serverID, key string, now time.Time) (nodeprotocol.OperationResponse, error) {

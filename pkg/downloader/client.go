@@ -3,18 +3,21 @@ package downloader
 import (
 	"context"
 	"errors"
+	"net"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/resourcecontent"
 )
 
 const (
 	SourceURL                       = "url"
 	SourceTorrent                   = "torrent"
 	SourcePan115Share               = "115_share"
+	SourceQuarkShare                = "quark_share"
 	SourceProviderItem              = "provider_item"
 	OutputConstraintNone            = "none"
 	OutputConstraintLocalStaging    = "local_staging"
@@ -22,29 +25,45 @@ const (
 )
 
 type Capabilities struct {
-	Pause            bool   `json:"pause"`
-	Resume           bool   `json:"resume"`
-	Cancel           bool   `json:"cancel"`
-	DeleteData       bool   `json:"delete_data"`
-	DownloadSpeed    bool   `json:"download_speed"`
-	UploadSpeed      bool   `json:"upload_speed"`
-	ETA              bool   `json:"eta"`
-	Seeding          bool   `json:"seeding"`
-	NativeOffline    bool   `json:"native_offline"`
-	ShareReceive     bool   `json:"share_receive"`
-	OutputConstraint string `json:"output_constraint"`
+	SelectiveFileGroups            bool   `json:"selective_file_groups"`
+	RemoteSelectiveFilesCapability string `json:"remote_selective_files_capability,omitempty"`
+	SelectiveFiles                 bool   `json:"selective_files"`
+	Pause                          bool   `json:"pause"`
+	Resume                         bool   `json:"resume"`
+	Cancel                         bool   `json:"cancel"`
+	DeleteData                     bool   `json:"delete_data"`
+	DownloadSpeed                  bool   `json:"download_speed"`
+	UploadSpeed                    bool   `json:"upload_speed"`
+	ETA                            bool   `json:"eta"`
+	Seeding                        bool   `json:"seeding"`
+	NativeOffline                  bool   `json:"native_offline"`
+	// CanTryWithoutSeeders permits an execution attempt without a public live
+	// swarm count. It is not proof of source availability or accepted output.
+	CanTryWithoutSeeders bool   `json:"can_try_without_seeders"`
+	ShareReceive         bool   `json:"share_receive"`
+	OutputConstraint     string `json:"output_constraint"`
 }
 
 type Config struct {
-	BaseURL               string
-	Username              string
-	Password              string
-	CloudDriver           cloud.NativeOfflineDriver
+	// Supplied only after the factory verifies its frozen account binding.
+	OfflineAccountNamespace string
+	BaseURL                 string
+	Username                string
+	Password                string
+	CloudDriver             cloud.NativeOfflineDriver
+	// ShareDriver supports native share receivers without requiring offline download.
+	ShareDriver           cloud.ShareBrowseDriver
 	ProviderStorageRootID string
 	ProviderDirectoryID   string
+	// Local-only frozen locators; they are not provider IDs or Node wire grants.
+	ProviderStorageRootPath string
+	ProviderDirectoryPath   string
 }
 
 type Source struct {
+	OfflineRequired  *OfflineRequiredPlan       `json:"-"`
+	AllFilesVerified bool                       `json:"-"`
+	ContentSelection *resourcecontent.Selection `json:"-"`
 	// ShareSelection is internal-only and persisted encrypted by Server.
 	ShareSelection *cloud.ShareSelection
 	Kind           string
@@ -54,6 +73,12 @@ type Source struct {
 	// ProviderItemID is an internal-only adoption source. HTTP input must never
 	// accept it and public DTOs must never expose it.
 	ProviderItemID string
+}
+
+// SubmissionReconciler reads only the original submitted operation. It must not
+// create a provider task or a replacement directory when the result is unknown.
+type SubmissionReconciler interface {
+	ReconcileSubmission(context.Context, SubmitRequest) (Task, error)
 }
 
 type SubmitRequest struct {
@@ -67,6 +92,9 @@ type SubmitRequest struct {
 }
 
 type File struct {
+	// NativeIndex is supplied only when the provider exposes a stable native
+	// file index. Missing is not equivalent to index zero or a display row.
+	NativeIndex      *int   `json:"native_index,omitempty"`
 	RelativePath     string `json:"relative_path"`
 	Size             int64  `json:"size"`
 	ProviderItemID   string `json:"provider_item_id,omitempty"`
@@ -141,7 +169,10 @@ type ManifestClient interface {
 	Manifest(context.Context, string) (Manifest, error)
 }
 
+// Task.Progress is a percentage in [0, 100], not a fractional ratio. Nil means
+// no progress observation; provider status text is not completion proof.
 type Task struct {
+	Offline        *OfflineObservation
 	ID             string
 	Name           string
 	Status         string
@@ -225,7 +256,22 @@ func (r *Registry) Build(providerType string, config Config) (Client, error) {
 	if !ok {
 		return nil, errors.New("downloader provider is unavailable")
 	}
-	return entry.builder(config)
+	client, err := entry.builder(config)
+	if err != nil {
+		return nil, err
+	}
+	// NativeOffline is a declared execution contract, not a best-effort hint.
+	// Each such adapter must explicitly classify its actual source; silently
+	// treating a missing optional method as non-offline would bypass policy.
+	if entry.capabilities.NativeOffline {
+		if _, ok := client.(OfflineLifecycleClient); !ok {
+			return nil, Error("downloader_offline_lifecycle_unsupported", false, nil)
+		}
+		if _, ok := client.(OfflineObserver); !ok {
+			return nil, Error("downloader_offline_lifecycle_unsupported", false, nil)
+		}
+	}
+	return client, nil
 }
 
 func (r *Registry) Capabilities(providerType string) (Capabilities, bool) {
@@ -265,4 +311,98 @@ func ErrorInfo(err error) (code string, retryable bool) {
 		return provider.Code, provider.Retryable
 	}
 	return "downloader_unavailable", true
+}
+
+const (
+	FailureTargetValidation    = "target_validation"
+	FailureTaskDirectory       = "task_directory"
+	FailureOfflineSubmission   = "offline_submission"
+	FailureSelectionSubmission = "selection_submission"
+	FailurePreparation         = "preparation"
+	FailureSeedUpload          = "seed_upload"
+	FailureShareReceive        = "share_receive"
+)
+
+// FailureDiagnostic is a finite observation of the adapter boundary. Reaching
+// a submission boundary is not proof that a provider write was dispatched.
+// Timeout/Canceled are true only when the error chain positively reports them.
+// No provider identity, URL, body or raw error crosses this projection.
+type FailureDiagnostic struct {
+	Stage                string
+	ProviderCode         string
+	Timeout              bool
+	Canceled             bool
+	ProviderOperation    string
+	ProviderHTTPStatus   int
+	ProviderErrno        int
+	ProviderResponseKind string
+}
+
+// ProviderFailureDetailer exposes safe per-request facts through an error chain.
+// Implementations must never return URLs, response text or resource identities.
+type ProviderFailureDetailer interface {
+	ProviderFailureDetails() (operation string, httpStatus int, providerErrno int, responseKind string)
+}
+
+type failureStageError struct {
+	stage string
+	cause error
+}
+
+func (e *failureStageError) Error() string { code, _ := ErrorInfo(e.cause); return code }
+func (e *failureStageError) Unwrap() error { return e.cause }
+
+// WithFailureStage preserves the original semantic/recovery error chain. It
+// must never grant retry or undispatched-write authority from a stage label.
+func WithFailureStage(err error, stage string) error {
+	if err == nil {
+		return nil
+	}
+	switch stage {
+	case FailureTargetValidation, FailureTaskDirectory, FailureOfflineSubmission, FailureSelectionSubmission, FailurePreparation, FailureSeedUpload, FailureShareReceive:
+		return &failureStageError{stage: stage, cause: err}
+	default:
+		return err
+	}
+}
+
+func FailureDiagnosticFromError(err error) (FailureDiagnostic, bool) {
+	var staged *failureStageError
+	if !errors.As(err, &staged) {
+		return FailureDiagnostic{}, false
+	}
+	diagnostic := FailureDiagnostic{Stage: staged.stage, Timeout: errors.Is(err, context.DeadlineExceeded), Canceled: errors.Is(err, context.Canceled)}
+	var network net.Error
+	if errors.As(err, &network) && network.Timeout() {
+		diagnostic.Timeout = true
+	}
+	var provider *cloud.ProviderError
+	if errors.As(err, &provider) {
+		switch provider.Code {
+		case cloud.CodeCookieInvalid, cloud.CodeAuthExpired, cloud.CodeRateLimited, cloud.CodeUnavailable,
+			cloud.CodeResponseInvalid, cloud.CodeNotFound, cloud.CodeOfflineNoQuota, cloud.CodeOfflineBadLink,
+			cloud.CodeOfflineTaskExists, cloud.CodeShareExpired, cloud.CodeSharePassword, cloud.CodeShareInvalid,
+			cloud.CodeShareEmpty, cloud.CodeShareTooLarge, cloud.CodeShareUnknown, cloud.CodeConflict, cloud.CodeMutationUnknown:
+			diagnostic.ProviderCode = provider.Code
+		}
+	}
+	var detail ProviderFailureDetailer
+	if errors.As(err, &detail) {
+		operation, status, errno, kind := detail.ProviderFailureDetails()
+		switch operation {
+		case "submit", "reconcile", "cancel", "share_receive":
+			diagnostic.ProviderOperation = operation
+		}
+		if status >= 100 && status <= 599 {
+			diagnostic.ProviderHTTPStatus = status
+		}
+		if errno >= -2147483648 && errno <= 2147483647 {
+			diagnostic.ProviderErrno = errno
+		}
+		switch kind {
+		case "http_error", "provider_error", "invalid_response", "read_error", "response_too_large":
+			diagnostic.ProviderResponseKind = kind
+		}
+	}
+	return diagnostic, true
 }

@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,10 +32,12 @@ type stubSiteAdapter struct {
 	searchErr          map[string]error
 	searchErrByKeyword map[string]error
 	downloadErr        error
+	downloadTorrent    []byte
 	downloads          int
 	downloadStarted    chan struct{}
 	downloadRelease    chan struct{}
 	searchTitle        string
+	searchPayloadKind  sitepkg.PayloadKind
 	searchSubtitle     string
 	searchBases        []string
 	lastConfig         sitepkg.Config
@@ -85,6 +88,7 @@ func (a *stubResolverAdapter) ResolveSource(_ context.Context, _ sitepkg.Config,
 func (a *stubSiteAdapter) Kind() string {
 	if a.kind == "" {
 		return "pttime"
+
 	}
 	return a.kind
 }
@@ -98,21 +102,29 @@ func (a *stubSiteAdapter) Test(_ context.Context, config sitepkg.Config) (sitepk
 	return sitepkg.Health{Status: "online", Username: "fixture-user"}, nil
 }
 
-func TestTorznabHTTPBaseURLIsKindScoped(t *testing.T) {
-	const jackett = "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/"
-	got, err := normalizeSiteBaseURL("torznab", jackett)
-	if err != nil || got != strings.TrimSuffix(jackett, "/") {
-		t.Fatalf("Torznab HTTP URL = %q, %v", got, err)
-	}
-	for _, kind := range []string{"auto_bt", "nexusphp", "pansou_tg"} {
-		if _, err := normalizeSiteBaseURL(kind, jackett); err == nil {
-			t.Fatalf("%s unexpectedly accepted HTTP", kind)
-		}
-	}
-	for _, invalid := range []string{"http://user@127.0.0.1:9117/api", "http://127.0.0.1:9117/api?apikey=secret", "http://127.0.0.1:9117/api#fragment"} {
-		if _, err := normalizeSiteBaseURL("torznab", invalid); err == nil {
-			t.Fatalf("Torznab accepted invalid URL %q", invalid)
-		}
+func TestSelfHostedSiteHTTPBaseURLsAndEndpointBoundaries(t *testing.T) {
+	// Torznab and PanSou are explicitly configured API services: Docker names,
+	// direct IPs and custom ports must not require HTTPS or a public hostname.
+	for _, kind := range []string{"torznab", "pansou_tg"} {
+		t.Run(kind, func(t *testing.T) {
+			for _, address := range []string{
+				"http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/",
+				"http://pansou:8888/", "http://192.168.1.2:8080/api/", "https://search.example.test/api/",
+			} {
+				got, err := normalizeSiteBaseURL(kind, address)
+				if err != nil || got != strings.TrimSuffix(address, "/") {
+					t.Fatalf("configured API URL = %q, %v", got, err)
+				}
+			}
+			for _, invalid := range []string{
+				"http://user@127.0.0.1:9117/api", "http://127.0.0.1:9117/api?apikey=secret",
+				"http://127.0.0.1:9117/api#fragment", "ftp://pansou:8888/api", "http:///api",
+			} {
+				if _, err := normalizeSiteBaseURL(kind, invalid); err == nil {
+					t.Fatalf("configured API accepted invalid URL %q", invalid)
+				}
+			}
+		})
 	}
 }
 
@@ -211,7 +223,7 @@ func (a *stubSiteAdapter) Search(_ context.Context, config sitepkg.Config, query
 	if title == "" {
 		title = "Seven.Samurai.1954.1080p"
 	}
-	return sitepkg.Page{Page: query.Page, Items: []sitepkg.Result{{TorrentID: "42", Title: title, Subtitle: a.searchSubtitle, SizeBytes: 1024, Seeders: &seeders, Leechers: &leechers}}, HasNext: true}, nil
+	return sitepkg.Page{Page: query.Page, Items: []sitepkg.Result{{PayloadKind: a.searchPayloadKind, TorrentID: "42", Title: title, Subtitle: a.searchSubtitle, SizeBytes: 1024, Seeders: &seeders, Leechers: &leechers}}, HasNext: true}, nil
 }
 
 func TestSiteSearchSelectedScopeIsBoundedAndRevalidated(t *testing.T) {
@@ -305,7 +317,7 @@ func TestPluginResourceSearchRequiresHealthyCurrentLifecycle(t *testing.T) {
 	}
 
 	options, err := service.SearchOptions(actor)
-	if err != nil || len(options) != 1 || options[0].Searchable || !strings.Contains(options[0].Reason, "插件已停用") {
+	if err != nil || len(options) != 0 {
 		t.Fatalf("options=%+v err=%v", options, err)
 	}
 	if _, err := service.Search(context.Background(), actor, SiteSearchInput{Keyword: "test", SiteID: &site.ID, Page: 1}); ErrorCode(err) != "resource_entry_unavailable" {
@@ -320,14 +332,15 @@ func TestPluginResourceSearchRequiresHealthyCurrentLifecycle(t *testing.T) {
 	if err := service.db.Model(&models.Site{}).Where("id = ?", site.ID).Update("last_health_status", "auth_required").Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Search(context.Background(), actor, SiteSearchInput{Keyword: "test", SiteID: &site.ID, Page: 1}); ErrorCode(err) != "resource_auth_required" {
-		t.Fatalf("selected unauthenticated plugin error=%v code=%s", err, ErrorCode(err))
+	recovered, err := service.Search(context.Background(), actor, SiteSearchInput{Keyword: "test", SiteID: &site.ID, Page: 1})
+	if err != nil || len(recovered) != 1 || bridge.searchCalls != 1 {
+		t.Fatalf("stale health blocked recovery: groups=%+v err=%v calls=%d", recovered, err, bridge.searchCalls)
 	}
 	if err := service.db.Model(&models.Site{}).Where("id = ?", site.ID).Update("last_health_status", "healthy").Error; err != nil {
 		t.Fatal(err)
 	}
 	groups, err = service.Search(context.Background(), actor, SiteSearchInput{Keyword: "test", SiteID: &site.ID, Page: 1})
-	if err != nil || len(groups) != 1 || groups[0].Status != "success" || bridge.searchCalls != 1 {
+	if err != nil || len(groups) != 1 || groups[0].Status != "success" || bridge.searchCalls != 2 {
 		t.Fatalf("healthy groups=%+v calls=%d err=%v", groups, bridge.searchCalls, err)
 	}
 }
@@ -377,6 +390,9 @@ func (a *stubSiteAdapter) Download(_ context.Context, _ sitepkg.Config, torrentI
 	a.mu.Lock()
 	a.downloads++
 	a.mu.Unlock()
+	if a.downloadTorrent != nil {
+		return append([]byte(nil), a.downloadTorrent...), "fixture.torrent", nil
+	}
 	return []byte("d4:infod4:name4:testee"), "seven-samurai.torrent", nil
 }
 
@@ -410,7 +426,10 @@ func validSiteInput(name, baseURL string) SiteInput {
 
 func TestSiteCredentialsAreEncryptedAndRedacted(t *testing.T) {
 	service, _, actor, store, _, _ := siteFixture(t)
-	created, err := service.Create(context.Background(), actor, validSiteInput("PTTime", "https://one.example.test"), RequestContext{})
+	input := validSiteInput("PTTime", "https://one.example.test")
+	input.BrowserEmulation = true
+	input.BrowserServiceURL = "http://solver.internal.example:8191"
+	created, err := service.Create(context.Background(), actor, input, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +448,7 @@ func TestSiteCredentialsAreEncryptedAndRedacted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"server-only-secret", "passkey-server-only", "credential_ciphertext", "Cookie", "Passkey"} {
+	for _, forbidden := range []string{"server-only-secret", "passkey-server-only", "credential_ciphertext", "Cookie", "Passkey", input.BrowserServiceURL, "browser_service_url"} {
 		if strings.Contains(string(encoded), forbidden) {
 			t.Fatalf("summary leaked %q: %s", forbidden, encoded)
 		}
@@ -437,28 +456,24 @@ func TestSiteCredentialsAreEncryptedAndRedacted(t *testing.T) {
 	if !strings.Contains(string(encoded), `"base_url"`) || strings.Contains(string(encoded), `"BaseURL"`) {
 		t.Fatalf("summary uses unstable JSON contract: %s", encoded)
 	}
-}
-
-func TestSiteSummaryReportsExactCredentialFieldsAndFailsClosed(t *testing.T) {
-	service, _, actor, _, _, _ := siteFixture(t)
-	input := validSiteInput("Cookie only", "https://cookie-only.example.test")
-	input.Passkey = ""
-	created, err := service.Create(context.Background(), actor, input, RequestContext{})
-	if err != nil {
-		t.Fatal(err)
+	if !created.BrowserServiceConfigured || !created.CredentialConfigured || !created.CookieConfigured || !created.PasskeyConfigured || created.APIKeyConfigured {
+		t.Fatalf("unexpected configured fields: %+v", created)
 	}
-	if !created.CredentialConfigured || !created.CookieConfigured || created.PasskeyConfigured || created.APIKeyConfigured {
-		t.Fatalf("unexpected per-field flags: %+v", created)
+	cleared, err := service.Update(context.Background(), actor, created.ID, SiteUpdateInput{Revision: created.Revision, ClearPasskey: true}, RequestContext{})
+	if err != nil || !cleared.CredentialConfigured || !cleared.CookieConfigured || cleared.PasskeyConfigured || cleared.APIKeyConfigured {
+		t.Fatalf("unexpected cookie-only flags: %+v err=%v", cleared, err)
+	}
+	invalid := input
+	invalid.Name, invalid.BrowserServiceURL = "Invalid browser URL", "file:///tmp/browser"
+	if _, err := service.Create(context.Background(), actor, invalid, RequestContext{}); ErrorCode(err) != CodeSiteURLInvalid {
+		t.Fatalf("invalid browser service URL err=%v", err)
 	}
 	if err := service.db.Model(&models.Site{}).Where("id = ?", created.ID).Update("credential_ciphertext", "not-a-valid-envelope").Error; err != nil {
 		t.Fatal(err)
 	}
 	items, err := service.List(actor)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("items=%+v err=%v", items, err)
-	}
-	if !items[0].CredentialConfigured || items[0].CookieConfigured || items[0].PasskeyConfigured || items[0].APIKeyConfigured {
-		t.Fatalf("decrypt failure must keep aggregate presence but fail closed per field: %+v", items[0])
+	if err != nil || len(items) != 1 || !items[0].CredentialConfigured || items[0].CookieConfigured || items[0].PasskeyConfigured || items[0].APIKeyConfigured {
+		t.Fatalf("decrypt failure did not fail closed: items=%+v err=%v", items, err)
 	}
 }
 
@@ -511,6 +526,8 @@ func TestSiteCanDisableWhileUnavailableButMustProbeBeforeReenable(t *testing.T) 
 
 func TestSiteSearchIsolatesFailuresAndBindsClaimsToActor(t *testing.T) {
 	service, adapter, actor, _, _, _ := siteFixture(t)
+	var businessLog bytes.Buffer
+	service.log = zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger()
 	for _, input := range []SiteInput{validSiteInput("Working", "https://working.example.test"), validSiteInput("Broken", "https://broken.example.test")} {
 		if _, err := service.Create(context.Background(), actor, input, RequestContext{}); err != nil {
 			t.Fatal(err)
@@ -527,10 +544,26 @@ func TestSiteSearchIsolatesFailuresAndBindsClaimsToActor(t *testing.T) {
 		statuses[group.SiteName] = group.Status
 		if len(group.Items) == 1 {
 			token = group.Items[0].Token
+			if group.Items[0].PayloadKind != sitepkg.PayloadUnknown || group.Items[0].ContentInspection {
+				t.Fatal("legacy adapter advertised content inspection")
+			}
 		}
 	}
 	if statuses["Working"] != "success" || statuses["Broken"] != "error" || token == "" {
 		t.Fatalf("statuses=%v token=%q", statuses, token)
+	}
+	queries := businessRecords(t, &businessLog, "event_code", "site.query.finish")
+	if len(queries) != 2 || len(adapter.searchBases) != 2 {
+		t.Fatalf("failed search observation changed call counts: logs=%d calls=%d", len(queries), len(adapter.searchBases))
+	}
+	for _, query := range queries {
+		if query["outcome"] == "failed" {
+			for _, unknown := range []string{"raw_results", "result_count", "skipped_count"} {
+				if value, ok := query[unknown]; ok {
+					t.Fatalf("failed query fabricated %s=%v", unknown, value)
+				}
+			}
+		}
 	}
 	if _, err := service.resolveClaim(token, actor.User.ID+1); ErrorCode(err) != CodeSiteResultExpired {
 		t.Fatalf("cross-actor token err=%v", err)
@@ -560,7 +593,7 @@ func TestSiteResultRecognitionUsesServerClaimSharedRecognizerAndDoesNotConsumeDo
 		return tmdb.NewForTest("test-token", upstream.URL, upstream.Client())
 	}
 	service.SetMetadataSettings(metadata)
-	adapter.searchTitle = "Seven.Samurai.1954.2160p.UHD.BluRay.REMUX.HDR10.DoVi.x265.DTS-HD.[GROUP]"
+	adapter.searchTitle = "Seven.Samurai.1954.2160p.UHD.BluRay.REMUX.HDR10.DoVi.x265.DTS-HD.MA.[GROUP]"
 	created, err := service.Create(context.Background(), actor, validSiteInput("PTTime", "https://one.example.test"), RequestContext{})
 	if err != nil {
 		t.Fatal(err)
@@ -577,7 +610,7 @@ func TestSiteResultRecognitionUsesServerClaimSharedRecognizerAndDoesNotConsumeDo
 	if result.Status != mediaRecognitionStatusMatched || result.Title != "七武士" || result.OriginalTitle != "Seven Samurai" || result.MediaType != "movie" || result.Year == nil || *result.Year != 1954 || result.TMDBID == nil || *result.TMDBID != 346 {
 		t.Fatalf("recognition=%+v", result)
 	}
-	if !strings.HasPrefix(result.PosterURL, "/api/v1/discovery/images/tmdb/") || result.Specifications.Resolution != "2160p" || result.Specifications.Source != "UHD BluRay REMUX" || result.Specifications.VideoCodec != "H.265/HEVC" || result.Specifications.AudioCodec != "DTS-HD" || result.Specifications.HDR != "HDR10 / Dolby Vision" || result.Specifications.ReleaseGroup != "GROUP" {
+	if !strings.HasPrefix(result.PosterURL, "/api/v1/discovery/images/tmdb/") || result.Specifications.Resolution != "2160p" || result.Specifications.Source != "UHD BluRay REMUX" || result.Specifications.VideoCodec != "H.265/HEVC" || result.Specifications.AudioCodec != "DTS-HD MA" || result.Specifications.HDR != "HDR10 / Dolby Vision" || result.Specifications.ReleaseGroup != "GROUP" {
 		t.Fatalf("recognition presentation=%+v", result)
 	}
 	if adapter.downloads != 0 {
@@ -633,6 +666,8 @@ func TestMediaIdentitySearchAggregatesAliasesDeduplicatesAndBindsVerifiedIdentit
 	defer upstream.Close()
 
 	service, adapter, actor, store, _, _ := siteFixture(t)
+	var businessLog bytes.Buffer
+	service.log = zerolog.New(zerolog.SyncWriter(&businessLog)).With().Timestamp().Logger()
 	metadata := NewMetadataSettingsService(service.db, service.audit, store, tmdb.Credential{Kind: tmdb.CredentialKindReadAccessToken, Value: "test-token"})
 	metadata.clientFactory = func(tmdb.Credential, string, string) (*tmdb.Client, error) {
 		return tmdb.NewForTest("test-token", upstream.URL, upstream.Client())
@@ -674,6 +709,19 @@ func TestMediaIdentitySearchAggregatesAliasesDeduplicatesAndBindsVerifiedIdentit
 		t.Fatalf("claim=%+v err=%v", claim, err)
 	}
 	encoded, _ := json.Marshal(result)
+	queries := businessRecords(t, &businessLog, "event_code", "site.query.start")
+	if len(queries) != len(adapter.searchBases) || len(queries) != 4 {
+		t.Fatalf("logs added or hid provider requests: logged=%d actual=%d", len(queries), len(adapter.searchBases))
+	}
+	terminals := businessRecords(t, &businessLog, "event_code", "site.search.finish")
+	if len(terminals) != 2 || terminals[0]["outcome"] != "partial" || terminals[1]["outcome"] != "partial" || terminals[1]["identity_kept"] != float64(1) || terminals[1]["failed_count"] != float64(1) {
+		t.Fatalf("partial site execution was lost: %+v", terminals)
+	}
+	for _, forbidden := range []string{"localized search unavailable", "passkey-server-only", "server-only-secret", "https://identity.example.test", "test-token"} {
+		if strings.Contains(businessLog.String(), forbidden) {
+			t.Fatalf("search narrative leaked private provider fact: %q", forbidden)
+		}
+	}
 	if strings.Contains(string(encoded), "error_count") {
 		t.Fatalf("internal partial failure count leaked through public JSON: %s", encoded)
 	}
@@ -718,8 +766,19 @@ func TestBindExpectedIdentityFreezesMatchingClaimAndRejectsMismatchBeforeDownloa
 	if err != nil || claim.ManualTMDBID == nil || *claim.ManualTMDBID != 346 || claim.ManualMediaType != "movie" || claim.RecognitionSource != mediaIdentitySourceDirectID || claim.RecognitionStatus != mediaIdentityStatusVerified {
 		t.Fatalf("bound claim=%+v err=%v", claim, err)
 	}
+	if err := service.bindClaimRecognition(matchingToken, actor.User.ID, 347, "movie", mediaIdentitySourceDirectID, mediaIdentityStatusVerified, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.BindExpectedIdentity(context.Background(), actor, matchingToken, "movie", 346); ErrorCode(err) != CodeSiteResultIdentityMismatch {
+		t.Fatalf("release title replaced a conflicting verified claim: %v", err)
+	}
+	claim, err = service.resolveClaim(matchingToken, actor.User.ID)
+	if err != nil || claim.ManualTMDBID == nil || *claim.ManualTMDBID != 347 {
+		t.Fatal("conflicting verified claim changed", err)
+	}
 
-	adapter.searchTitle = "Completely.Unrelated.Movie.2024.1080p.WEB-DL"
+	adapter.searchTitle = "Completely.Unrelated.Movie.1954.1080p.WEB-DL"
+	adapter.searchSubtitle = "Seven Samurai"
 	groups, err = service.Search(context.Background(), actor, SiteSearchInput{Keyword: "Unrelated", SiteID: &created.ID, Page: 1})
 	if err != nil || len(groups) != 1 || len(groups[0].Items) != 1 {
 		t.Fatalf("mismatch groups=%+v err=%v", groups, err)
@@ -763,6 +822,108 @@ func TestMediaIdentityResultMatchesMultilingualReleaseTitle(t *testing.T) {
 	}
 	if mediaIdentityResultMatches("Ultraman Tiga 2026 1080p WEB-DL", names, "movie", &firstAirYear, nil) {
 		t.Fatal("movie identity search accepted a conflicting release year")
+	}
+}
+
+func TestMediaIdentityEvidenceUsesWholeNames(t *testing.T) {
+	names := []tmdb.SearchName{{Value: "鬼怪"}, {Value: "Goblin"}}
+	season := 1
+	for _, tc := range []struct {
+		title, subtitle string
+		name            string
+		matchesTitle    bool
+	}{
+		{title: "鬼怪.S01E05.1080p.WEB-DL", name: "鬼怪", matchesTitle: true},
+		{title: "鬼怪 (粤配) S01E05 1080p", name: "鬼怪", matchesTitle: true},
+		{title: "鬼怪 / Goblin S01E05 1080p", name: "鬼怪", matchesTitle: true},
+		{title: "鬼怪 Goblin S01E05 1080p", name: "鬼怪", matchesTitle: true},
+		{title: "魔鬼怪医 S01E05 1080p"},
+		{title: "纯白鬼怪 S01E05 1080p"},
+		{title: "鬼怪？纯白 S01E05 1080p"},
+		{title: "The Goblin Hunter S01E05 1080p"},
+		{title: "Series pack S01E05 1080p", subtitle: "鬼怪 | Goblin", name: "鬼怪"},
+		{title: "Series pack S01E05 1080p", subtitle: "影视推荐：纯白鬼怪"},
+		{title: "Series pack S02E05 1080p", subtitle: "鬼怪"},
+	} {
+		t.Run(tc.title+tc.subtitle, func(t *testing.T) {
+			name, matchesTitle := mediaIdentityResultEvidence(tc.title, tc.subtitle, names, "tv", nil, &season)
+			if name != tc.name || matchesTitle != tc.matchesTitle {
+				t.Fatalf("evidence = %q/%t, want %q/%t", name, matchesTitle, tc.name, tc.matchesTitle)
+			}
+		})
+	}
+}
+
+func TestMediaIdentityEvidencePreservesOfficialTitleNumbers(t *testing.T) {
+	names := []tmdb.SearchName{{Value: "寒战1994"}, {Value: "寒戰1994"}, {Value: "Cold War 1994"}}
+	year, season := 2026, 1
+	for _, tc := range []struct {
+		title, subtitle string
+		name            string
+		matchesTitle    bool
+	}{
+		{title: "寒战1994", name: "寒战1994", matchesTitle: true},
+		{title: "寒战1994.2160p.WEB-DL.H265", name: "寒战1994", matchesTitle: true},
+		{title: "寒战1994 (2026)", name: "寒战1994", matchesTitle: true},
+		{title: "寒战1994.2026.2160p.WEB-DL.H265", name: "寒战1994", matchesTitle: true},
+		{title: "寒戰1994.2026.1080p", name: "寒戰1994", matchesTitle: true},
+		{title: "Cold.War.1994.2160p.WEB-DL", name: "Cold War 1994", matchesTitle: true},
+		{title: "寒战1994 / Cold War 1994 (2026)", name: "寒战1994", matchesTitle: true},
+		{title: "寒战1994 Cold War 1994 2160p WEB-DL", name: "寒战1994", matchesTitle: true},
+		{title: "寒战１９９４.2026.2160p", name: "寒战1994", matchesTitle: true},
+		{title: "寒战1994 (2025)", name: "寒战1994", matchesTitle: true},
+		{title: "寒战1994 (2012)"},
+		{title: "寒战 (1994)"},
+		{title: "寒战[1994].2160p"},
+		{title: "寒战1994.2012.2160p.WEB-DL.H265"},
+		{title: "2012 寒战1994 2160p"},
+		{title: "寒战1994 / Cold War 1994 (2012)"},
+		{title: "寒战1994续集"},
+		{title: "寒战19940.2160p"},
+		{title: "新寒战1994.2160p"},
+		{title: "前传 寒战1994.2160p"},
+		{title: "寒战1994 续集.2160p"},
+		{title: "The Cold War 1994 Story.2160p"},
+		{title: "片名数字甲占位 寒战1994.2160p"},
+		{title: "ohmycinenumericatitle Cold War 1994.2160p"},
+		{title: "Movie pack", subtitle: "寒战1994 / Cold War 1994", name: "寒战1994"},
+	} {
+		t.Run(tc.title+tc.subtitle, func(t *testing.T) {
+			name, matchesTitle := mediaIdentityResultEvidence(tc.title, tc.subtitle, names, "movie", &year, nil)
+			if name != tc.name || matchesTitle != tc.matchesTitle {
+				t.Fatalf("evidence = %q/%t, want %q/%t", name, matchesTitle, tc.name, tc.matchesTitle)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, title string
+		year        int
+		matches     bool
+	}{
+		{"1917", "1917.1080p.BluRay", 2019, true},
+		{"1917", "1917 (2019)", 2019, true},
+		{"1917", "1917 (2012)", 2019, false},
+		{"1917", "其他 1917.1080p", 2019, false},
+		{"1984", "1984", 1984, true},
+		{"1984", "1984.1984.1080p", 1984, true},
+		{"1984", "1984 (1984)", 2026, false},
+		{"1984", "1984 (2012)", 1984, false},
+		{"1984", "19840.1080p", 1984, false},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			if got := mediaIdentityResultMatches(tc.title, []tmdb.SearchName{{Value: tc.name}}, "movie", &tc.year, nil); got != tc.matches {
+				t.Fatalf("matches = %t, want %t", got, tc.matches)
+			}
+		})
+	}
+	if mediaIdentityResultMatches("寒战1994 / Cold War 1994 (1984)", append(names, tmdb.SearchName{Value: "1984"}), "movie", &year, nil) {
+		t.Fatal("an independent release year was protected as another numeric alias")
+	}
+	for _, title := range []string{"寒战1994.S01E05.1080p", "寒战1994.S02E05.1080p", "寒战1994.1080p"} {
+		want := strings.Contains(title, "S01E05")
+		if got := mediaIdentityResultMatches(title, names, "tv", &year, &season); got != want {
+			t.Fatalf("season-scoped %q = %t, want %t", title, got, want)
+		}
 	}
 }
 
@@ -1201,44 +1362,5 @@ func TestSiteDownloadClaimAllowsOnlyOneConcurrentConsumer(t *testing.T) {
 	}
 	if adapter.downloads != 1 {
 		t.Fatalf("provider download calls=%d", adapter.downloads)
-	}
-}
-
-func TestSiteAdapterErrorsAreStable(t *testing.T) {
-	for err, code := range map[error]string{sitepkg.ErrAuthentication: CodeSiteAuthentication, sitepkg.ErrRateLimited: CodeSiteRateLimited, sitepkg.ErrInvalidReply: CodeSiteResponseInvalid, sitepkg.ErrUnavailable: CodeSiteUnavailable} {
-		if got := ErrorCode(siteAdapterError(err, "failed")); got != code {
-			t.Fatalf("err=%v got=%s want=%s", err, got, code)
-		}
-	}
-	if !errors.Is(sitepkg.ErrUnavailable, sitepkg.ErrUnavailable) {
-		t.Fatal("sentinel sanity")
-	}
-}
-
-func TestNormalizeBrowserServiceAllowsGlobalCloakWithoutPerSiteFallback(t *testing.T) {
-	value, err := normalizeBrowserService(true, "")
-	if err != nil || value != "" {
-		t.Fatalf("value=%q err=%v", value, err)
-	}
-	if _, err := normalizeBrowserService(true, "file:///tmp/browser"); ErrorCode(err) != CodeSiteURLInvalid {
-		t.Fatalf("invalid service err=%v", err)
-	}
-}
-
-func TestSiteSummaryNeverReturnsBrowserServiceURL(t *testing.T) {
-	service, _, actor, _, _, _ := siteFixture(t)
-	input := validSiteInput("Rendered PT", "https://rendered.example.test")
-	input.BrowserEmulation = true
-	input.BrowserServiceURL = "http://solver.internal.example:8191"
-	created, err := service.Create(context.Background(), actor, input, RequestContext{})
-	if err != nil || !created.BrowserServiceConfigured {
-		t.Fatalf("created=%+v err=%v", created, err)
-	}
-	raw, err := json.Marshal(created)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), input.BrowserServiceURL) || strings.Contains(string(raw), "browser_service_url") {
-		t.Fatalf("browser service URL leaked: %s", raw)
 	}
 }

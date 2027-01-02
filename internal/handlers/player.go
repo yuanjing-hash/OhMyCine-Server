@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
+	serverlog "github.com/yuanjing-hash/OhMyCine-Server/internal/logging"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/middleware"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/services"
@@ -121,10 +124,10 @@ func (a *API) playerCapabilitiesWithServices(actor services.Actor) []string {
 func playerCapabilities(actor services.Actor) []string {
 	capabilities := []string{"server_connection", "playback_history_sync", "media_favorites", "media_collections"}
 	if actor.HasPermission(authz.PermissionMediaLibrariesRead) {
-		capabilities = append(capabilities, "canonical_playback_history_v1", "persistent_category_artwork_v1", "media_overview_v1", "media_catalog", "direct_stream")
+		capabilities = append(capabilities, "canonical_playback_history_v1", "persistent_category_artwork_v1", "media_overview_v1", "media_catalog", "direct_stream", "playback_check_v1", "player_sidecar_subtitles_v1")
 	}
 	if actor.HasPermission(authz.PermissionDiscoveryRead) {
-		capabilities = append(capabilities, "discovery_search")
+		capabilities = append(capabilities, "discovery_search", services.MixedDiscoveryCapability)
 	}
 	if actor.HasPermission(authz.PermissionDownloadsCreate) {
 		capabilities = append(capabilities, "acquisition_create", "download_control")
@@ -423,14 +426,64 @@ func (a *API) PlayerSearch(c *gin.Context) {
 	success(c, http.StatusOK, page)
 }
 
+func (a *API) PlayerMediaEntrySubtitles(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	id, ok := a.playerPathID(c, "id")
+	if !ok {
+		return
+	}
+	tracks, err := a.signedProxy.PlayerEntrySubtitles(c.Request.Context(), mustActor(c), id)
+	if err != nil {
+		writeError(c, a.log, err)
+		return
+	}
+	success(c, http.StatusOK, gin.H{"version": 1, "subtitles": tracks})
+}
+
+func (a *API) PlayerMediaEntrySubtitle(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	id, ok := a.playerPathID(c, "id")
+	if !ok {
+		return
+	}
+	body, size, err := a.signedProxy.OpenPlayerEntrySubtitle(c.Request.Context(), mustActor(c), id, c.Param("track"))
+	if err != nil {
+		writeError(c, a.log, err)
+		return
+	}
+	defer body.Close()
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.DataFromReader(http.StatusOK, size, "application/octet-stream", io.LimitReader(body, size), nil)
+}
+
 func (a *API) PlayerMediaEntryStream(c *gin.Context) {
 	id, ok := a.playerPathID(c, "id")
 	if !ok {
 		return
 	}
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		c.Header("Cache-Control", "no-store")
+		writeError(c, a.log, invalid("播放检查参数无效", nil))
+		return
+	}
+	if values, exists := query["check"]; exists {
+		c.Header("Cache-Control", "no-store")
+		if c.Request.Method != http.MethodGet || len(values) != 1 || values[0] != "1" {
+			writeError(c, a.log, invalid("播放检查参数无效", nil))
+			return
+		}
+		check, err := a.signedProxy.CheckPlayerEntryDetails(c.Request.Context(), mustActor(c), id, c.GetHeader("User-Agent"), c.Request.RemoteAddr)
+		if err != nil {
+			a.playerStreamError(c, "preflight", err)
+			return
+		}
+		success(c, http.StatusOK, check)
+		return
+	}
 	stream, err := a.signedProxy.ResolvePlayerEntry(c.Request.Context(), mustActor(c), id, c.GetHeader("User-Agent"), c.Request.RemoteAddr)
 	if err != nil {
-		writeError(c, a.log, err)
+		a.playerStreamError(c, "resolve", err)
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -445,6 +498,16 @@ func (a *API) PlayerMediaEntryStream(c *gin.Context) {
 	}
 	c.Header("Location", stream.RedirectURL)
 	c.Status(http.StatusFound)
+}
+
+func (a *API) playerStreamError(c *gin.Context, stage string, err error) {
+	writeError(c, a.log, err)
+	if c.Writer.Status() == http.StatusBadGateway {
+		op := serverlog.OperationSignedProxy
+		op.Event(a.log.Error()).Str("request_id", middleware.RequestIDFrom(c)).
+			Str("stage", stage).Str("error_code", services.ErrorCode(err)).
+			Msg(op.Message("Player 播放直链解析失败"))
+	}
 }
 
 func mustActor(c *gin.Context) services.Actor {

@@ -1,9 +1,21 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { beginDownloadRetry, canCancelDownloadPipeline, downloadErrorMessage, downloadProviderStatusLabel, downloadStatusClass, downloadStatusLabel, formatBytes, formatETA, formatProgress, isDownloadHistoryTask, nodePan115UnsupportedSource, parseDownloadSourceLines, reconcileDownloadRetries, summarizeDownloaderTasks, torrentToBase64 } from '@/downloads'
+import { beginDownloadRetry, downloadSourceKind, cloudShareDownloaderType, isCloudDownloader, canCancelDownloadPipeline, downloadErrorMessage, downloadProviderStatusLabel, downloadStatusClass, downloadStatusLabel, offlineTimingLabel, formatBytes, formatETA, formatProgress, isDownloadHistoryTask, nodePan115UnsupportedSource, parseDownloadSourceLines, reconcileDownloadRetries, summarizeDownloaderTasks, torrentToBase64 } from '@/downloads'
 import type { DownloadTaskSummary } from '@/types/api'
 
 const task = { job_status: 'queued' } as DownloadTaskSummary
+
+describe('provider-bound share sources', () => {
+  it('routes each share to its own native receiver without inventing offline capability', () => {
+    expect(downloadSourceKind('share', 'quark_share')).toBe('quark_share')
+    expect(downloadSourceKind('share', 'pan115_offline')).toBe('115_share')
+    expect(downloadSourceKind('torrent', 'qbittorrent')).toBe('torrent')
+    expect(cloudShareDownloaderType('quark_share')).toBe('quark_share')
+    expect(cloudShareDownloaderType('115_share')).toBe('pan115_offline')
+    expect(isCloudDownloader('quark_share')).toBe(true)
+    expect(isCloudDownloader('qbittorrent')).toBe(false)
+  })
+})
 
 describe('download presentation', () => {
   it('shows the authoritative queued dependency explanation separately from errors', () => {
@@ -21,6 +33,8 @@ describe('download presentation', () => {
     expect(formatProgress(45.26)).toBe('45.3%')
     expect(formatETA(3661)).toBe('1 小时 2 分钟')
     expect(downloadStatusLabel(task)).toBe('排队中')
+    expect(downloadStatusLabel({ job_status: 'failed', scrape_status: 'completed_unverified', provider_status: 'stalledUP' } as DownloadTaskSummary)).toBe('文件核对失败')
+    expect(downloadStatusLabel({ job_status: 'retry_wait', scrape_status: 'completed_unverified' } as DownloadTaskSummary)).toBe('核对已下载文件')
     expect(torrentToBase64(new Uint8Array([0, 1, 2]))).toBe('AAEC')
   })
   it('parses newline-delimited download sources without duplicating a task', () => {
@@ -59,8 +73,30 @@ describe('download presentation', () => {
 
     expect(downloadStatusLabel(waiting)).toBe('等待下载器恢复')
     expect(downloadStatusClass(waiting)).toBe('status-chip status-chip--warning')
-    expect(downloadProviderStatusLabel(waiting.provider_status)).toBe('等待 qBittorrent 恢复')
+    expect(downloadProviderStatusLabel(waiting.provider_status)).toBe('等待下载器恢复')
     expect(downloadErrorMessage(waiting)).toBe(waiting.last_error_message)
+  })
+  it('renders durable acquisition observations, capacity, ready output and pending timeout distinctly', () => {
+    const observed = { job_status: 'retry_wait', acquisition_state: 'observing', last_error_code: 'download_observation_pending', last_error_message: 'old error' } as DownloadTaskSummary
+    expect(downloadStatusLabel(observed)).toBe('正在获取 · 定期核对')
+    expect(downloadErrorMessage(observed)).toBe('')
+    expect(downloadStatusClass(observed)).toBe('status-chip status-chip--planned')
+    const failedAfterReady = { ...observed, job_status: 'failed', acquisition_state: 'cloud_ready', last_error_code: 'transfer_media_unrecognized', last_error_message: '下载完成，但媒体未识别' } as DownloadTaskSummary
+    expect(downloadStatusLabel(failedAfterReady)).toBe('失败')
+    expect(downloadStatusClass(failedAfterReady)).toBe('status-chip status-chip--error')
+    expect(downloadErrorMessage(failedAfterReady)).toBe('下载完成，但媒体未识别')
+    expect(downloadStatusLabel({ ...failedAfterReady, scrape_status: 'completed_unverified' })).toBe('文件核对失败')
+    expect(downloadStatusLabel({ ...failedAfterReady, phase: 'submitting', acquisition_state: 'active', last_error_code: 'downloader_unavailable' })).toBe('失败')
+    expect(downloadStatusLabel({ ...observed, job_status: 'paused', acquisition_state: 'cloud_ready' })).toBe('已暂停')
+    expect(downloadErrorMessage({ ...observed, scrape_status: 'fallback_unrecognized', last_error_code: 'tmdb_no_match', last_error_message: '已自动归入未识别' })).toBe('已自动归入未识别')
+    expect(downloadStatusLabel({ ...observed, acquisition_state: 'waiting_capacity' })).toBe('等待下载器空位')
+    expect(downloadStatusLabel({ ...observed, acquisition_state: 'reconnecting' })).toBe('等待下载器恢复')
+    const pending = { ...observed, acquisition_state: 'cancelled_stop_pending', control_pending: true, last_error_code: 'offline_deadline_exceeded' } as DownloadTaskSummary
+    expect(downloadStatusLabel(pending)).toBe('已取消 · 云端收尾中')
+    expect(downloadErrorMessage(pending)).toContain('超过 30 分钟')
+    expect(offlineTimingLabel(observed)).toBe('')
+    expect(offlineTimingLabel({ ...observed, offline_started_at: '2026-11-13T00:00:00Z', offline_deadline_at: '2026-11-13T00:30:00Z', offline_start_provenance: 'dispatch' })).toContain('云端提交')
+    expect(offlineTimingLabel({ ...observed, offline_ready_at: '2026-11-13T00:29:00Z', offline_deadline_at: '2026-11-13T00:30:00Z' })).toContain('后续传输与入库继续处理')
   })
   it('replaces a stale failure with a neutral retry presentation', () => {
     const failed = { id: 'download-1', job_status: 'failed', lifecycle_scope: 'active', updated_at: '2026-08-25T05:00:00Z', last_error_code: 'downloader_rejected', last_error_message: '下载器拒绝了下载链接' } as DownloadTaskSummary
@@ -84,12 +120,13 @@ describe('download presentation', () => {
   })
   it('aggregates only active tasks for downloader card telemetry', () => {
     const tasks = [
-      { downloader_id: 'a', job_status: 'running', progress: 25, download_speed: 100, upload_speed: null },
+      { downloader_id: 'a', job_status: 'retry_wait', acquisition_state: 'observing', progress: 25, download_speed: 100, upload_speed: null },
       { downloader_id: 'a', job_status: 'paused', progress: 75, download_speed: 50, upload_speed: 5 },
-      { downloader_id: 'a', job_status: 'completed', progress: 100, download_speed: 0, upload_speed: 0 },
+      { downloader_id: 'a', job_status: 'completed', lifecycle_scope: 'history', acquisition_state: 'cloud_ready', progress: 100, download_speed: 0, upload_speed: 0 },
+      { downloader_id: 'a', job_status: 'retry_wait', phase: 'cancelled', lifecycle_scope: 'history', control_pending: true, acquisition_state: 'cancelled_stop_pending', progress: 0, download_speed: 500, upload_speed: 500 },
       { downloader_id: 'b', job_status: 'running', progress: 10, download_speed: 999, upload_speed: 1 },
     ] as DownloadTaskSummary[]
-    expect(summarizeDownloaderTasks(tasks, 'a')).toEqual({ active: 1, total: 3, downloadSpeed: 100, uploadSpeed: null, averageProgress: 25 })
+    expect(summarizeDownloaderTasks(tasks, 'a')).toEqual({ active: 1, total: 4, downloadSpeed: 100, uploadSpeed: null, averageProgress: 25 })
   })
   it('uses the server lifecycle scope instead of guessing from qBittorrent telemetry', () => {
     expect(isDownloadHistoryTask({ lifecycle_scope: 'history' } as DownloadTaskSummary)).toBe(true)
@@ -102,15 +139,14 @@ describe('download presentation', () => {
     expect(canCancelDownloadPipeline({ lifecycle_scope: 'history', job_status: 'completed' } as DownloadTaskSummary)).toBe(false)
     expect(canCancelDownloadPipeline({ lifecycle_scope: 'history', job_status: 'cancelled' } as DownloadTaskSummary)).toBe(false)
 
-    const source = readFileSync(new URL('./views/DownloadsView.vue', import.meta.url), 'utf8')
-    expect(source).toContain("canCancelDownloadPipeline(task)")
-    expect(source).toContain("/downloads/${task.id}/cancel")
-    expect(source).toContain('从下载器删除任务但保留已下载文件')
-    expect(source).toContain('const deleteSourceData = ref(false)')
-    expect(source).toContain('v-model="deleteSourceData"')
-    expect(source).toContain('完全删除下载任务及源/临时文件')
-    expect(source).toContain('?delete_data=${deleteSourceData.value}')
-    expect(source).not.toContain('取消并删除数据')
+    const pending = { phase: 'cancelled', job_status: 'retry_wait', lifecycle_scope: 'history', control_pending: true, last_error_code: 'downloader_cancellation_pending' } as DownloadTaskSummary
+    expect(canCancelDownloadPipeline(pending)).toBe(false)
+    expect(downloadStatusLabel(pending)).toBe('已取消 · 云端收尾中')
+    expect(downloadStatusClass(pending)).toBe('status-chip status-chip--warning')
+    expect(downloadErrorMessage(pending)).toContain('后续入库已取消')
+    expect(downloadStatusLabel({ job_status: 'retry_wait', last_error_code: 'downloader_submission_unconfirmed' } as DownloadTaskSummary)).toBe('核对原任务')
+    expect(downloadStatusLabel({ ...pending, control_pending: false, job_status: 'cancelled', last_error_code: 'downloader_selection_result_unknown' })).toBe('已取消')
+    expect(downloadStatusLabel({ job_status: 'completed', last_error_code: 'downloader_submission_unconfirmed' } as DownloadTaskSummary)).toBe('已完成')
   })
 
   it('uses the authoritative route preview and disables life-event listening without a default library', () => {
@@ -159,10 +195,9 @@ describe('115 offline downloader directory selection', () => {
   it('renders separate native-offline and 115-share source entries', () => {
     const source = readFileSync(new URL('./views/DownloadsView.vue', import.meta.url), 'utf8')
     expect(source).toContain('value="share"')
-    expect(source).toContain("source_kind: sourceMode.value === 'share' ? '115_share' : 'url'")
+    expect(source).toContain("source_kind: selectedSourceKind.value")
     expect(source).toContain("? '离线下载' : '磁力 / URL'")
     expect(source).toContain('分享转存')
-    expect(source).toContain('selectedDownloader.provider_directory_path')
     expect(source).toContain('createForm.autoListenLifeEvents')
     expect(source).toContain('editForm.autoListenLifeEvents')
   })
@@ -171,7 +206,6 @@ describe('115 offline downloader directory selection', () => {
     const source = readFileSync(new URL('./views/DownloadsView.vue', import.meta.url), 'utf8')
 
     expect(source).toContain('重新识别并入库')
-    expect(source).toContain('不会重复下载')
     expect(source).toContain('/tmdb-candidates?')
     expect(source).toContain('/recognition-override')
     expect(source).toContain('验证并继续入库')

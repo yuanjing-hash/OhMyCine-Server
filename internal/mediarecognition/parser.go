@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/yuanjing-hash/OhMyCine-Server/pkg/metadata/releaseversion"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -31,8 +32,8 @@ var (
 	chineseSeasonPattern            = regexp.MustCompile(`第\s*([0-9零〇一二两兩三四五六七八九十百千]{1,12})\s*季(?:$|[^\p{L}\p{N}])`)
 	numericEpisodePattern           = regexp.MustCompile(`^0*([0-9]{1,5})$`)
 	yearTokenPattern                = regexp.MustCompile(`\b((?:18|19|20)[0-9]{2})\b`)
-	techTokenPattern                = regexp.MustCompile(`(?i)\b(?:4320p|2160p|1080p|720p|576p|480p|8k|4k|uhd|hq|[0-9]{2,3}\s*fps|bluray|blu-ray|bdrip|bdremux|remux|web[- .]?dl|webrip|hdtv|dvdrip|x264|x265|h\.?264|h\.?265|hevc|avc|av1|aac|dts(?:-hd)?|truehd|atmos|ddp?|hdr10\+?|hdr|dovi|dolby[ .]?vision|10[- .]?bit|8[- .]?bit|proper|repack|uncut|extended|director'?s[ .]?cut|amzn|netflix|nf|dsnp|hmax|atvp|itunes|bilibili|mkv|mp4|pgs|srt|ass|ssa|jpn?|eng|zh(?:[- .]?(?:cn|tw|hk))?)\b`)
-	audioChannelPattern             = regexp.MustCompile(`(?i)\b(?:aac|flac|lpcm|pcm|truehd|dts(?:-hd)?|ddp?|eac3|ac3)\s*[0-9](?:\s*[. ]\s*[0-9])?\b`)
+	techTokenPattern                = regexp.MustCompile(`(?i)\b(?:4320p|2160p|1080p|720p|576p|480p|8k|4k|uhd|hq|[0-9]{2,3}\s*fps|bluray|blu-ray|bdrip|bdremux|remux|web[- .]?dl|webrip|hdtv|dvdrip|x264|x265|h\.?264|h\.?265|hevc|avc|av1|aac|` + releaseversion.DTSExpression + `|truehd|atmos|ddp?|hdr10\+?|hdr|dovi|dolby[ .]?vision|10[- .]?bit|8[- .]?bit|proper|repack|uncut|extended|director'?s[ .]?cut|amzn|netflix|nf|dsnp|hmax|atvp|itunes|bilibili|mkv|mp4|pgs|srt|ass|ssa|jpn?|eng|zh(?:[- .]?(?:cn|tw|hk))?)\b`)
+	audioChannelPattern             = regexp.MustCompile(`(?i)\b(?:aac|flac|lpcm|pcm|truehd|` + releaseversion.DTSExpression + `|ddp?|eac3|ac3)\s*[0-9](?:\s*[. ]\s*[0-9])?\b`)
 	spacedTechPattern               = regexp.MustCompile(`(?i)\b(?:[hx]\s*26[45]|ddp?\s*[0-9](?:\s*[0-9])?|eac3|ac3|lpcm|flac|dvd\s*480p|hdtv\s*rip|bd\s*rip|web\s*rip|[0-9]{3,4}\s*x\s*[0-9]{3,4})\b`)
 	conditionalNoisePattern         = regexp.MustCompile(`(?i)\b(?:complete|edr|iq|[0-9]+\s*audios?|iso\s*pack|ultra\s+resolution|remastered|version)\b|全集`)
 	franchiseMovieIndexPattern      = regexp.MustCompile(`(?i)\bm\s*0*([0-9]{1,3})\b`)
@@ -564,9 +565,46 @@ func firstNonEmptyDomain(values ...string) string {
 
 func cleanTitleSurface(value string) string {
 	value = norm.NFC.String(value)
-	value = strings.NewReplacer("—", "-", "–", "-", "－", "-", "：", ":", "，", ",").Replace(value)
+	value = strings.NewReplacer("—", "-", "–", "-", "－", "-", "：", ":", "，", ",", "（", "(", "）", ")").Replace(value)
+	// Posts commonly decorate real release names with pictographs. Keep letters,
+	// accents and meaningful punctuation; symbols and emoji presentation/joiner
+	// characters must not become part of a TMDB query or break technical tokens.
+	value = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.So, r) || unicode.Is(unicode.Sk, r) || unicode.Is(unicode.Cf, r) || r == '\ufe0f' || r == '\ufe0e' {
+			return ' '
+		}
+		return r
+	}, value)
+	value = removeUnpairedTitleBrackets(value)
 	value = emptyBracketPattern.ReplaceAllString(value, " ")
 	return strings.Join(strings.Fields(strings.Trim(value, " \t-:,.·・《》\"'")), " ")
+}
+
+// Episode token removal may consume a boundary bracket next to a year. Remove
+// only the unmatched delimiters left behind, preserving meaningful pairs.
+func removeUnpairedTitleBrackets(value string) string {
+	runes := []rune(value)
+	stack := []int{}
+	remove := make(map[int]bool)
+	for i, r := range runes {
+		switch r {
+		case '(', '[', '【':
+			stack = append(stack, i)
+		case ')', ']', '】':
+			if len(stack) > 0 && ((r == ')' && runes[stack[len(stack)-1]] == '(') || (r == ']' && runes[stack[len(stack)-1]] == '[') || (r == '】' && runes[stack[len(stack)-1]] == '【')) {
+				stack = stack[:len(stack)-1]
+			} else {
+				remove[i] = true
+			}
+		}
+	}
+	for _, i := range stack {
+		remove[i] = true
+	}
+	for i := range remove {
+		runes[i] = ' '
+	}
+	return string(runes)
 }
 
 // stripTrailingReleaseNoise handles edition/audio fragments that become
@@ -697,6 +735,9 @@ func releaseGroupStyled(value string) bool {
 func canonicalSpecifications(values []string) []string {
 	result := make([]string, 0, len(values))
 	for _, value := range values {
+		if dts := releaseversion.DTSProfile(value); dts != "" {
+			value = dts
+		}
 		value = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(value), " ", ""))
 		if value == "" {
 			continue

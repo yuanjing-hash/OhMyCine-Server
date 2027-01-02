@@ -13,10 +13,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/authz"
 	"github.com/yuanjing-hash/OhMyCine-Server/internal/models"
+	"github.com/yuanjing-hash/OhMyCine-Server/internal/nodeclient"
 	cloudpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/cloud"
 	downloadpkg "github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/downloader/pan115offline"
 	"github.com/yuanjing-hash/OhMyCine-Server/pkg/nodeprotocol"
+	"gorm.io/gorm"
 )
 
 func TestNodeStorageSourcePlansFreezeLocalAndCrossAccountRoutes(t *testing.T) {
@@ -46,6 +48,25 @@ func TestNodeStorageSourcePlansFreezeLocalAndCrossAccountRoutes(t *testing.T) {
 	}
 	if _, _, err := nodeStorageSourceInput(downloadSourceEnvelope{Kind: downloadpkg.SourceURL, URL: "https://example.test/movie.iso"}); ErrorCode(err) != CodeTransferRouteUnsupported {
 		t.Fatalf("ordinary HTTP source err=%v", err)
+	}
+
+	quarkStorage := source
+	quarkStorage.Type, quarkStorage.RootPath = models.StorageTypeQuark, "storage-root"
+	selected, err := cloudpkg.EncodeSelectedShareSource("https://pan.quark.cn/s/abcd1234", cloudpkg.ShareSelection{Version: 1, Files: []cloudpkg.ShareTreeItem{{ID: "file-1", RelativePath: "movie.mkv", Size: 10}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := models.DownloadTask{ID: "task-1", ProviderTag: "omc-task-1", TargetStorageType: models.StorageTypeLocal, StagingRelativePath: "/nested/intake"}
+	plan, err := buildNodeStorageSourcePlan(quarkStorage, task, nodeprotocol.StorageSourceKindQuarkShareSelected, selected, "intake-id")
+	if err != nil || plan.DestinationRelativePath != task.StagingRelativePath || plan.OfflineDestinationID != "intake-id" {
+		t.Fatalf("frozen source path missing: %v", err)
+	}
+	task.StagingRelativePath = ""
+	if _, err = buildNodeStorageSourcePlan(quarkStorage, task, nodeprotocol.StorageSourceKindQuarkShareSelected, selected, "intake-id"); err == nil {
+		t.Fatal("child directory accepted without frozen path")
+	}
+	if plan, err = buildNodeStorageSourcePlan(quarkStorage, task, nodeprotocol.StorageSourceKindQuarkShareSelected, selected, quarkStorage.RootPath); err != nil || plan.DestinationRelativePath != "/" {
+		t.Fatalf("grant-root compatibility failed: %v", err)
 	}
 
 	raw, err := json.Marshal(cross)
@@ -160,6 +181,11 @@ func TestNodeStorageDownloaderRouteCannotChangeAfterAnyTask(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	limit := 5
+	changed, err := service.UpdateContext(context.Background(), actor, created.ID, UpdateDownloaderInput{MaxConcurrentDownloads: &limit}, RequestContext{})
+	if err != nil || changed.MaxConcurrentDownloads != limit {
+		t.Fatalf("Node early update lost concurrency: %+v %v", changed, err)
+	}
 	newName := "Remote 115 renamed"
 	if _, err := service.UpdateContext(context.Background(), actor, created.ID, UpdateDownloaderInput{Name: &newName}, RequestContext{}); err != nil {
 		t.Fatalf("safe name update: %v", err)
@@ -210,7 +236,14 @@ func TestStorageSourceGrantPersistsOnlyCredentialMetadata(t *testing.T) {
 	}
 	nodes := NewTransferNodeService(db, NewAuditService(db), connections.credentials)
 	magnet := "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
-	operationKey := "storage:source:grant-test"
+	operationKey := nodeclient.StorageSourceOperationKey("task-grant")
+	queue := NewQueueService(db, NewAuditService(db))
+	_, err = queue.EnqueueWith(EnqueueJobInput{OwnerID: actor.User.ID, JobType: "download", DisplayName: "grant"}, func(tx *gorm.DB, job models.Job) error {
+		return tx.Create(&models.DownloadTask{ID: "task-grant", OwnerID: actor.User.ID, JobID: job.ID, StagingStorageID: &storage.ID, NodeID: &node.ID, DownloaderName: "grant", ProviderType: models.DownloaderTypePan115Offline, Phase: models.DownloadTaskStatusDownloading, SourceCiphertext: "encrypted-fixture", DisplayName: "grant"}).Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	envelope, err := nodes.sealStorageSourceGrant(context.Background(), node, storage, "task-grant", operationKey, []string{nodeprotocol.StorageSourceGrantRead, nodeprotocol.StorageSourceGrantOfflineSubmit, nodeprotocol.StorageSourceGrantOfflineStatus}, magnet)
 	if err != nil {
 		t.Fatal(err)
